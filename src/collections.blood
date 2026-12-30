@@ -172,7 +172,7 @@ priv fn playlist_page(mut c: Canvas, app: App, k: u64, x: i32, y: i32, w: i32) -
         if !app.browse.set_blurb.is_empty() {
             title_line(mut c, left, bottom, rail, "About", I_LIST, .None)
             bottom += 48
-            bottom += std.num.min(900, Desktop.paragraph(left, bottom, rail, 900, SOFT, std.sys.utf8_to_utf16_nul(app.browse.set_blurb)))
+            bottom += std.num.min(900, rich_text(mut c, left, bottom, rail, 900, SOFT, app.browse.set_blurb))
         }
     }
     if !list.is_empty() {

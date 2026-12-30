@@ -2,6 +2,7 @@
 // its own generation, so a late response can never land on the next account.
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 #include <winhttp.h>
 #include <process.h>
 #include <stdlib.h>
@@ -128,6 +129,13 @@ int bd_days_ago(const WCHAR *iso) {
 }
 
 HWND bd_window(void);
+// Links come from other people's text, so only web addresses reach the shell.
+int bd_open_link(const WCHAR *url) {
+    if(wcsncmp(url,L"https://",8) && wcsncmp(url,L"http://",7))return 0;
+    for(const WCHAR *c=url;*c;c++) if(*c<=32 || *c==L'"') return 0;
+    return (INT_PTR)ShellExecuteW(bd_window(),L"open",url,NULL,NULL,SW_SHOWNORMAL)>32;
+}
+
 int bd_copy_link(const WCHAR *url) {
     if(!OpenClipboard(bd_window()))return 0;
     size_t n=(wcslen(url)+1)*sizeof(WCHAR);

@@ -149,34 +149,39 @@ priv fn banner(mut c: Canvas, app: App, n: u64, x: i32, y: i32, w: i32) needs { 
         tiny_action(mut c, exit, base + 1, 34, I_ELLIPSIS, "", false, .TrackMenu(n))
         let pos = exit - 7
         if span >= 399 {
-            let size = if wide { 106 } else { 34 }
+            let caption = if !wide { "" } else if queued { "In queue" } else { "Queue" }
+            let size = action_width(caption)
             pos -= size
-            tiny_action(mut c, pos, base + 1, size, if queued { I_CHECK } else { I_LIST_PLUS }, if !wide { "" } else if queued { "In queue" } else { "Queue" },
+            tiny_action(mut c, pos, base + 1, size, if queued { I_CHECK } else { I_LIST_PLUS }, caption,
                 queued, if queued { .Go(.Queue) } else { .QueueAdd(n) })
             pos -= 6
         }
         if span >= 597 && !app.social.editor {
-            let size = if span >= 850 { 134 } else { 34 }
+            let caption = if span >= 850 { "Add to playlist" } else { "" }
+            let size = action_width(caption)
             pos -= size
-            tiny_action(mut c, pos, base + 1, size, I_LIST_MUSIC, if size > 34 { "Add to playlist" } else { "" }, false, .PickSet(n))
+            tiny_action(mut c, pos, base + 1, size, I_LIST_MUSIC, caption, false, .PickSet(n))
             pos -= 6
         }
         if span >= 456 {
-            let size = if wide { 91 } else { 34 }
+            let caption = if wide { "Copy link" } else { "" }
+            let size = action_width(caption)
             pos -= size
-            tiny_action(mut c, pos, base + 1, size, I_LINK, if wide { "Copy link" } else { "" }, false, .CopyLink(n))
+            tiny_action(mut c, pos, base + 1, size, I_LINK, caption, false, .CopyLink(n))
             pos -= 6
         }
         if span >= 650 && !app.social.editor {
-            let size = if span >= 810 { 78 } else { 34 }
+            let caption = if span >= 810 { "Share" } else { "" }
+            let size = action_width(caption)
             pos -= size
-            tiny_action(mut c, pos, base + 1, size, I_SEND, if size > 34 { "Share" } else { "" }, false, .Go(.Share(n)))
+            tiny_action(mut c, pos, base + 1, size, I_SEND, caption, false, .Go(.Share(n)))
             pos -= 6
         }
         if span >= 503 && app.detail.repostable {
-            let size = if wide { 85 } else { 34 }
+            let caption = if wide { "Repost" } else { "" }
+            let size = action_width(caption)
             pos -= size
-            tiny_action(mut c, pos, base + 1, size, I_REPOST, if wide { "Repost" } else { "" }, app.home.reposts.contains(t.id), .Repost(n))
+            tiny_action(mut c, pos, base + 1, size, I_REPOST, caption, app.home.reposts.contains(t.id), .Repost(n))
             pos -= 6
         }
         composer(mut c, app, n, after, base - 2, pos - after)
@@ -342,7 +347,7 @@ priv fn comment_rows(mut c: Canvas, app: App, n: u64, x: i32, y: i32, w: i32) ->
         let count = if item.likes > 0 { compact(item.likes) } else { "" }
         let reaction = if item.likes > 0 { 35 + width_of(count, 12, 0) } else if heart { 30 } else { 0 }
         let width = if confirm { 144 } else { space + reaction + 4 }
-        let height = Desktop.paragraph(tx, top + 25, w - width - 52 - inset, 4096, SOFT, std.sys.utf8_to_utf16_nul(item.body))
+        let height = rich_text(mut c, tx, top + 25, w - width - 52 - inset, 4096, SOFT, item.body)
         if confirm {
             tiny_action(mut c, x + w - 138, top + 22, 100, I_TRASH_2, "Delete now", true, .RemoveComment(item.id))
             icon(mut c, x + w - 15, top + 36, I_X, 15, SOFT, .Dismiss)
@@ -402,7 +407,7 @@ priv fn detail(mut c: Canvas, app: App, n: u64, x: i32, y: i32, w: i32) -> i32 n
     top += 45
     if !app.detail.description.is_empty() {
         let cap = if app.detail.expanded { 32000 } else { 80 }
-        let h = Desktop.paragraph(x, top, width, cap, SOFT, std.sys.utf8_to_utf16_nul(app.detail.description))
+        let h = rich_text(mut c, x, top, width, cap, SOFT, app.detail.description)
         top += std.num.min(cap, h)
         if h > 80 {
             let over = hit(mut c, x, top + 3, 98, 26, .Expand)

@@ -1,0 +1,35 @@
+namespace blooddrop
+
+priv fn targets(line: str) -> str {
+    let out: Vec<str> = []
+    for span in links_in(line) { out.push(span.target.clone()) }
+    std.text.join(out, " ")
+}
+
+test "web addresses and mentions are found without the punctuation around them" {
+    assert targets("https://linktr.ee/antikvng") == "https://linktr.ee/antikvng"
+    assert targets("(more at linktr.ee/antikvng).") == "https://linktr.ee/antikvng"
+    assert targets("prod @some-one_2, thanks @mod's crew!") == "@some-one_2 @mod"
+    assert targets("HTTPS://Example.com/A?b=1 and www.example.co.uk") == "https://Example.com/A?b=1 https://www.example.co.uk"
+    assert targets("[ALL PLATFORMS] beats at beatstars.com") == "https://beatstars.com"
+}
+
+test "ordinary text, email addresses and other schemes are not links" {
+    for line in ["(1/?) v1.2/final w.i.p and/or", "mail me: someone@gmail.com", "@gmail.com", "file://c:/x javascript:alert(1)", "so... yeah. @ home"] {
+        assert targets(line).is_empty()
+    }
+}
+
+test "only SoundCloud pages open inside the app" {
+    assert soundcloud_page("http://www.soundcloud.com/antikvng/anima-nera?si=1") == "https://soundcloud.com/antikvng/anima-nera"
+    assert soundcloud_page("https://soundcloud.com/antikvng") == "https://soundcloud.com/antikvng"
+    assert soundcloud_page("https://soundcloud.com.example.net/antikvng").is_empty()
+    assert soundcloud_page("https://linktr.ee/antikvng").is_empty()
+}
+
+test "a selection copies the same text whichever way it was dragged" {
+    let forward = Selection { value: "one\ntwo three", anchor: 2, head: 7 }
+    let backward = Selection { value: "one\ntwo three", anchor: 7, head: 2 }
+    assert picked_text(forward) == "e\r\ntwo" && picked_text(backward) == "e\r\ntwo"
+    assert picked_text(Selection { value: "one", anchor: 2, head: 2 }).is_empty()
+}

@@ -115,7 +115,7 @@ priv fn creator_rail(mut c: Canvas, app: App, p: u64, x: i32, y: i32, w: i32) ->
     let top = y + 70
     if !a.bio.is_empty() {
         let cap = if a.expanded { 32000 } else { 123 }
-        let height = Desktop.paragraph(x, top, w, cap, SOFT, std.sys.utf8_to_utf16_nul(a.bio))
+        let height = rich_text(mut c, x, top, w, cap, SOFT, a.bio)
         top += std.num.min(height, cap)
         if height > 123 {
             inline_link(mut c, x, top + 4, 93, if a.expanded { "Show less" } else { "Show more" }, .ArtistBio(p))
@@ -175,7 +175,7 @@ priv fn profile_discussion(mut c: Canvas, app: App, comments: Vec<ProfileComment
             heart(mut c, x + w - 55, top + 66, app, n)
             icon(mut c, x + w - 17, top + 66, I_ELLIPSIS, 17, MUTED, .TrackMenu(n))
         }
-        let h = Desktop.paragraph(left + offset, top + 60, w - 174 - offset, 4096, SOFT, std.sys.utf8_to_utf16_nul(entry.body))
+        let h = rich_text(mut c, left + offset, top + 60, w - 174 - offset, 4096, SOFT, entry.body)
         top += 83 + std.num.clamp(h, 21, 4096)
         if top < c.bottom && top >= c.clip_top { Desktop.box(x, top, w, 1, 0, EDGE) }
     }
@@ -213,7 +213,7 @@ priv fn creator_page(mut c: Canvas, app: App, p: u64, tab: u64, x: i32, y: i32, 
         top += 67
         if !a.bio.is_empty() {
             let cap = if a.expanded { 32000 } else { 45 }
-            let lines = Desktop.paragraph(x, top, w, cap, SOFT, std.sys.utf8_to_utf16_nul(a.bio))
+            let lines = rich_text(mut c, x, top, w, cap, SOFT, a.bio)
             top += std.num.min(cap, lines)
             if lines > 45 {
                 inline_link(mut c, x, top, 93, if a.expanded { "Show less" } else { "Show more" }, .ArtistBio(p))

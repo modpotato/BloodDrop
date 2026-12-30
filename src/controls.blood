@@ -10,7 +10,7 @@ priv enum Action {
     WriteComment(u64), ToggleTime(u64), PostComment(u64), Repost(u64), ApiConnect, MoreComments, MoreLikes,
     Person(u64), Follow(u64), CopyArtist(u64), CopySet(u64), EmptyQueue, MoreResults, RetryBrowse, ArtistBio(u64),
     CommentAuthor(u64), Reply(u64), React(u64), AskRemove(u64), RemoveComment(u64), SearchSubmit, SearchFocus, Filter, ClearFilter, PlayAll(Page, bool), Order, Grid, Read(i32, bool),
-    MessageEdit, MessageSend, MessageLink(u64, u64), MyTracks, FindRecipient, ShareTime, ShareWith(u64), CopyShare, SaveSet(u64), RepostSet(u64),
+    MessageEdit, MessageSend, MessageLink(u64, u64), Link(u64), TextAt(u64), MyTracks, FindRecipient, ShareTime, ShareWith(u64), CopyShare, SaveSet(u64), RepostSet(u64),
     PickSet(u64), SetName, TogglePrivacy, SubmitSet(u64),
     ChooseUpload, UploadField(u64), DiscardUpload, Publish, UploadPrivacy, FollowCard(u64),
     Seek, Volume, Dismiss, Fetch(i32), Switch(u64), Artist(u64), Offline, Web(i32), Theme(Edit)
@@ -30,6 +30,9 @@ priv struct Canvas {
     anchor_x: i32 = 0, anchor_y: i32 = 0,
     hits: Vec<Hit> = [], pressed: Hit = Hit {},
     list_rows: Vec<Hit> = []
+    links: Vec<Link> = []
+    blocks: Vec<TextBlock> = []
+    picked: Selection = Selection {}
     max_scroll: i32 = 0, max_queue: i32 = 0,
     clip_top: i32 = 0, clip_end: i32 = 0
 }

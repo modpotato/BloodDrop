@@ -571,18 +571,13 @@ void bd_wave(int x,int y,int w,int h,int split,int hover,const BYTE *levels,size
     for(int i=0;i<6;i++)GdipDeleteBrush(paints[i]);
 }
 
-// Return the full text height even when the preview is collapsed.
-int bd_paragraph(int x,int y,int w,int cap,UINT rgb,const WCHAR *value) {
-    if(!*value || w<=0 || scale<=0)return 0;
-    select_text(14,0,rgb);
-    RECT area={px(x),px(y),px(x+w),px(y)};
-    UINT opts=DT_NOPREFIX|DT_WORDBREAK|DT_EDITCONTROL|DT_EXPANDTABS;
-    DrawTextW(back,value,-1,&area,opts|DT_CALCRECT);
-    int full=(int)((area.bottom-area.top)/scale+0.99f);
-    area.right=px(x+w);
-    area.bottom=px(y+min(full,cap)+1);
-    if(area.top<height && area.bottom>0)DrawTextW(back,value,-1,&area,opts|DT_WORD_ELLIPSIS);
-    return full;
+// Blood wraps longer text itself and only needs the height of one line.
+int bd_line_height(void) {
+    TEXTMETRICW m={0};
+    if(scale<=0)return 19;
+    select_text(14,0,0);
+    GetTextMetricsW(back,&m);
+    return (int)(m.tmHeight/scale+0.99f);
 }
 
 void bd_banner_end(int x,int y,int w,int h) {

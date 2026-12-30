@@ -238,7 +238,7 @@ priv fn conversation_page(mut c: Canvas, app: App, p: u64, x: i32, y: i32, w: i3
             if top < c.bottom && top > -46 { portrait(x + 3, top, 38, photo) }
             text(x + 54, top, w - 190, 21, 14, 1, if me { RED } else { WHITE }, if me { "You" } else { artist.name })
             right(x + w - 123, top, 122, 21, 12, MUTED, if note.date.is_empty() { "Just now" } else { time_ago(note.date) })
-            let height = Desktop.paragraph(x + 54, top + 25, w - 61, 4096, SOFT, std.sys.utf8_to_utf16_nul(note.text))
+            let height = rich_text(mut c, x + 54, top + 25, w - 61, 4096, SOFT, note.text)
             top += 50 + std.num.clamp(height, 20, 4096)
             if !note_link(note.text).is_empty() {
                 muted_button(mut c, x + 54, top - 14, 163, I_LINK, "Open in BloodDrop", .MessageLink(i, j))

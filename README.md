@@ -8,8 +8,8 @@
 <h3 align="center">A native SoundCloud client for Windows, written in Blood.</h3>
 
 <p align="center">
-  <a href="https://github.com/modpotato/BloodDrop/releases/download/v0.1.0/BloodDrop-0.1.0-windows-x64.msi"><strong>Download installer</strong></a>
-  · <a href="https://github.com/modpotato/BloodDrop/releases/download/v0.1.0/BloodDrop-0.1.0-windows-x64-portable.zip">Portable ZIP</a>
+  <a href="https://github.com/modpotato/BloodDrop/releases/download/v0.1.1/BloodDrop-0.1.1-windows-x64.msi"><strong>Download installer</strong></a>
+  · <a href="https://github.com/modpotato/BloodDrop/releases/download/v0.1.1/BloodDrop-0.1.1-windows-x64-portable.zip">Portable ZIP</a>
   · <a href="docs/guide.md">User guide</a>
   · <a href="https://github.com/modpotato/BloodDrop/releases">Releases</a>
 </p>
@@ -22,7 +22,7 @@ Open your feed, line up the next few tracks and leave a comment at the exact sec
 
 ## Get started
 
-Download the **[Windows x64 installer](https://github.com/modpotato/BloodDrop/releases/tag/v0.1.0)** and open BloodDrop from Start. It installs for your Windows user. For the portable build, extract the whole ZIP to a writable folder and run `BloodDrop.exe` there.
+Download the **[Windows x64 installer](https://github.com/modpotato/BloodDrop/releases/tag/v0.1.1)** and open BloodDrop from Start. It installs for your Windows user. For the portable build, extract the whole ZIP to a writable folder and run `BloodDrop.exe` there.
 
 - **Try it first.** Search public music, or open **Local files** and drop in your own MP3 or WAV.
 - **Bring your library.** Open **Settings → Accounts → Sign in with SoundCloud**. Add another account to keep libraries separate.

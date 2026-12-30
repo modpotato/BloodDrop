@@ -1,0 +1,259 @@
+namespace blooddrop
+
+// Longer SoundCloud text: selectable with the mouse, with clickable web
+// addresses and @mentions.
+priv struct Span { start: u64, end: u64, target: str }
+
+@derive(Copy)
+priv struct Run { start: u64, end: u64 }
+
+// One block of text as the last frame laid it out, for mapping the pointer back to it.
+priv struct TextBlock { value: str, x: i32, y: i32, row: i32, lines: Vec<Run> = [] }
+
+priv struct Link { block: u64, target: str }
+
+// Byte offsets into the value of one block. Empty while anchor == head.
+priv struct Selection {
+    page: Page = .Home, block: u64 = 0, value: str = "", anchor: u64 = 0, head: u64 = 0
+}
+
+priv fn handle_byte(b: u8) -> bool {
+    b >= 97 && b <= 122 || b >= 65 && b <= 90 || b >= 48 && b <= 57 || b == 45 || b == 95
+}
+
+// Brackets, quotes and sentence punctuation around a link are not part of it.
+priv fn opening(b: u8) -> bool { b == 34 || b == 39 || b == 40 || b == 60 || b == 91 || b == 123 }
+
+priv fn closing(b: u8) -> bool {
+    b == 33 || b == 34 || b == 39 || b == 41 || b == 44 || b == 46 || b == 58 || b == 59 ||
+        b == 62 || b == 63 || b == 93 || b == 125
+}
+
+priv fn web_host(host: str) -> bool {
+    let labels = host.split(".")
+    if labels.len() < 2 { return false }
+    for label in labels {
+        if label.is_empty() { return false }
+        for i in 0..label.len() { if !handle_byte(label.byte(i)) || label.byte(i) == 95 { return false } }
+    }
+    let last = labels[labels.len() - 1]
+    if last.len() < 2 || last.len() > 24 { return false }
+    for i in 0..last.len() { if last.byte(i) < 65 || last.byte(i) == 95 { return false } }
+    true
+}
+
+priv fn web_address(word: str) -> str {
+    let lower = std.text.ascii_lower_str(word)
+    for scheme in ["https://", "http://"] {
+        if !lower.starts_with(scheme) { continue }
+        if word.len() < scheme.len() + 3 || !word.contains(".") { return "" }
+        let rest = word[scheme.len()..word.len()].clone()
+        return "$scheme$rest"
+    }
+    if word.contains("@") { return "" }
+    let host = lower.split("/")[0].clone()
+    if !web_host(host) { return "" }
+    // A bare name such as "w.i.p" is not a link. Ask for a path or a familiar ending.
+    let familiar = host.starts_with("www.") || host.ends_with(".com") || host.ends_with(".net") ||
+        host.ends_with(".org") || host.ends_with(".gg") || host.ends_with(".ee") || host.ends_with(".io") ||
+        host.ends_with(".tv")
+    if !familiar && !word.contains("/") { return "" }
+    "https://$word"
+}
+
+priv fn links_in(line: str) -> Vec<Span> {
+    let spans: Vec<Span> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && line.byte(i) == 32 { i += 1 }
+        let start = i
+        while i < n && line.byte(i) != 32 { i += 1 }
+        let end = i
+        while start < end && opening(line.byte(start)) { start += 1 }
+        while end > start && closing(line.byte(end - 1)) { end -= 1 }
+        if end - start < 2 { continue }
+        let word = line[start..end].clone()
+        if word.starts_with("@") {
+            let stop: u64 = 1
+            while stop < word.len() && handle_byte(word.byte(stop)) { stop += 1 }
+            let domain = stop + 1 < word.len() && word.byte(stop) == 46 && handle_byte(word.byte(stop + 1))
+            if stop > 1 && !domain { spans.push(Span { start, end: start + stop, target: word[0..stop].clone() }) }
+            continue
+        }
+        let target = web_address(word)
+        if !target.is_empty() { spans.push(Span { start, end, target: move target }) }
+    }
+    move spans
+}
+
+// Greedy word wrap. A word wider than the column breaks between characters.
+priv fn wrap_line(line: str, w: i32) -> Vec<Run> needs { Desktop } {
+    let runs: Vec<Run> = []
+    let n = line.len()
+    let at: u64 = 0
+    while at < n {
+        let end = at
+        while end < n {
+            let next = end
+            while next < n && line.byte(next) == 32 { next += 1 }
+            while next < n && line.byte(next) != 32 { next += 1 }
+            if width_of(line[at..next], 14, 0) > w { break }
+            end = next
+        }
+        if end == at {
+            while end < n {
+                let next = end + 1
+                while next < n && !line.is_char_boundary(next) { next += 1 }
+                if end > at && width_of(line[at..next], 14, 0) > w { break }
+                end = next
+            }
+        }
+        runs.push(Run { start: at, end })
+        at = end
+        while at < n && line.byte(at) == 32 { at += 1 }
+    }
+    move runs
+}
+
+// Draws the lines that fit under `cap` and returns the full height.
+priv fn rich_text(mut c: Canvas, x: i32, y: i32, w: i32, cap: i32, color: u32, value: str) -> i32 needs { Desktop } {
+    if value.is_empty() || w <= 0 { return 0 }
+    let shown = value.replace("\r", "").replace("\t", "    ")
+    let row = Desktop.line_height()
+    let id = c.blocks.len()
+    let block = TextBlock { value: shown.clone(), x, y, row }
+    let height = 0
+    let base: u64 = 0
+    for line in shown.split("\n") {
+        let runs = wrap_line(line, w)
+        if runs.is_empty() { runs.push(Run { start: 0, end: 0 }) }
+        let spans = links_in(line)
+        for run in runs {
+            let top = y + height
+            height += row
+            if height > cap { continue }
+            block.lines.push(Run { start: base + run.start, end: base + run.end })
+            if top + row <= 0 || top >= c.h { continue }
+            let _ = hit(mut c, x, top, w, row, .TextAt(id))
+            highlight(c.picked, id, shown, x, top, row, base + run.start, base + run.end)
+            linked_line(mut c, id, x, top, w, row, color, line, run, spans)
+        }
+        base += line.len() + 1
+    }
+    c.blocks.push(move block)
+    height
+}
+
+priv fn highlight(picked: Selection, id: u64, value: str, x: i32, y: i32, h: i32, start: u64, end: u64) needs { Desktop } {
+    if picked.anchor == picked.head || picked.block != id || picked.value != value { return }
+    let from = std.num.max(start, std.num.min(picked.anchor, picked.head))
+    let to = std.num.min(end, std.num.max(picked.anchor, picked.head))
+    if from >= to { return }
+    let left = width_of(value[start..from], 14, 0)
+    Desktop.box(x + left, y, width_of(value[start..to], 14, 0) - left, h, 0, SELECTED)
+}
+
+// The character boundary nearest the pointer. Above or below the block means
+// its first or last character.
+priv fn offset_at(block: TextBlock, mx: i32, my: i32) -> u64 needs { Desktop } {
+    if block.lines.is_empty() || my < block.y { return 0 }
+    let line = ((my - block.y) / std.num.max(1, block.row)).to_u64()
+    if line >= block.lines.len() { return block.lines[block.lines.len() - 1].end }
+    let run = block.lines[line]
+    let at = run.start
+    let before = 0
+    while at < run.end {
+        let next = at + 1
+        while next < run.end && !block.value.is_char_boundary(next) { next += 1 }
+        let width = width_of(block.value[run.start..next], 14, 0)
+        if mx < block.x + (before + width) / 2 { return at }
+        before = width
+        at = next
+    }
+    run.end
+}
+
+// Start a selection under the pointer, or drop the old one.
+priv fn press_text(mut c: Canvas, page: Page, action: Action) needs { Desktop } {
+    c.picked = Selection {}
+    let id = match action {
+        .TextAt(id) => id,
+        .Link(i) => if i < c.links.len() { c.links[i].block } else { return },
+        _ => return
+    }
+    if id >= c.blocks.len() { return }
+    let at = offset_at(c.blocks[id], c.mx, c.my)
+    c.picked = Selection { page, block: id, value: c.blocks[id].value.clone(), anchor: at, head: at }
+}
+
+// True when the pointer moved the end of the selection.
+priv fn drag_text(mut c: Canvas) -> bool needs { Desktop } {
+    let id = c.picked.block
+    if id >= c.blocks.len() || c.blocks[id].value != c.picked.value { return false }
+    let at = offset_at(c.blocks[id], c.mx, c.my)
+    if at == c.picked.head { return false }
+    c.picked.head = at
+    true
+}
+
+priv fn picked_text(picked: Selection) -> str {
+    let from = std.num.min(picked.anchor, picked.head)
+    let to = std.num.min(picked.value.len(), std.num.max(picked.anchor, picked.head))
+    if from >= to { return "" }
+    let part = picked.value[from..to].clone()
+    part.replace("\n", "\r\n")
+}
+
+priv fn linked_line(mut c: Canvas, block: u64, x: i32, y: i32, w: i32, h: i32, color: u32, line: str, run: Run, spans: Vec<Span>) needs { Desktop } {
+    let at = run.start
+    for span in spans {
+        let start = std.num.max(span.start, at)
+        let end = std.num.min(span.end, run.end)
+        if start >= end { continue }
+        if start > at {
+            let offset = width_of(line[run.start..at], 14, 0)
+            text(x + offset, y, w - offset + 8, h, 14, 0, color, line[at..start])
+        }
+        let left = x + width_of(line[run.start..start], 14, 0)
+        let width = width_of(line[start..end], 14, 0)
+        let id = c.links.len()
+        let over = hit(mut c, left, y, width, h, .Link(id))
+        c.links.push(Link { block, target: span.target.clone() })
+        text(left, y, width + 8, h, 14, 0, RED, line[start..end])
+        if over { Desktop.box(left, y + h - 2, width, 1, 0, RED) }
+        at = end
+    }
+    if at < run.end {
+        let offset = width_of(line[run.start..at], 14, 0)
+        text(x + offset, y, w - offset + 8, h, 14, 0, color, line[at..run.end])
+    }
+}
+
+// SoundCloud addresses BloodDrop can show itself, in their canonical form.
+priv fn soundcloud_page(url: str) -> str {
+    let link = search_link(url)
+    let lower = std.text.ascii_lower_str(link)
+    for prefix in ["https://soundcloud.com/", "http://soundcloud.com/", "https://www.soundcloud.com/", "http://www.soundcloud.com/"] {
+        if !lower.starts_with(prefix) { continue }
+        let path = link[prefix.len()..link.len()].clone()
+        let page = "https://soundcloud.com/$path"
+        if card_link(page) || public_link(page) { return move page }
+    }
+    ""
+}
+
+// The text was written by someone else: open only profiles and web addresses.
+priv fn follow_link(mut app: App, target: str) needs { Desktop } {
+    if target.starts_with("@") {
+        show_artist(mut app, std.text.ascii_lower_str(target[1..target.len()].clone()), 0)
+        return
+    }
+    let page = soundcloud_page(target)
+    if !page.is_empty() {
+        app.query = move page
+        open_search(mut app)
+    } else if Desktop.open_link(std.sys.utf8_to_utf16_nul(target)) == 0 {
+        app.error = "Couldn’t open that link."
+    }
+}

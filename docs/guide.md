@@ -28,6 +28,7 @@ Home and Search work without an account. On a fresh installation the player offe
 | Space | Play or pause |
 | Left / Right | Seek five seconds |
 | Ctrl+Left / Ctrl+Right | Previous or next track |
+| Drag, then Ctrl+C | Select and copy text from descriptions, comments, bios and messages |
 | Up / Down | Adjust volume |
 | Esc | Dismiss an editor or menu, clear a filter, or go back |
 

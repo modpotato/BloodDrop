@@ -224,6 +224,8 @@ priv fn execute(mut app: App, action: Action, wide: bool) needs { Desktop, Audio
             if valid_artist(handle) { show_artist(mut app, handle, 2) } else { go(mut app, .Files) }
         },
         .MessageLink(thread, note) => open_note(mut app, thread, note),
+        // The target lives on the canvas, so the click handler follows it.
+        .Link(_) | .TextAt(_) => {},
         .ShareTime => { app.browse.share.timed = !app.browse.share.timed },
         .FindRecipient => find_recipient(mut app),
         .ShareWith(p) => share_with(mut app, p),
@@ -491,6 +493,7 @@ priv fn input(mut app: App, mut c: Canvas, event: i32, a: i32, b: i32) -> bool n
         c.my = b
         let now = target(c)
         if event == 2 {
+            if c.pressed.action is .TextAt(_) | .Link(_) { return drag_text(mut c) }
             if c.pressed.action is .QueueDrag(_) { return true }
             if c.pressed.action is .Volume | .Seek | .Scrub(_) { slide_value(mut app, c.pressed, a); return true }
             if old.action == now.action && now.action != .Seek && !(now.action is .Scrub(_) | .Mark(_)) { return false }
@@ -498,7 +501,9 @@ priv fn input(mut app: App, mut c: Canvas, event: i32, a: i32, b: i32) -> bool n
         } else if event == 3 {
             c.pressed = now
             slide_value(mut app, now, a)
-            return now.action is .Volume | .Seek | .Scrub(_) | .QueueDrag(_)
+            let had = c.picked.anchor != c.picked.head
+            press_text(mut c, app.page, now.action)
+            return had || now.action is .Volume | .Seek | .Scrub(_) | .QueueDrag(_)
         } else {
             if c.pressed.action is .QueueDrag(from) { drop_queue(mut app, c, from) }
             else if c.pressed.action == now.action && now.action is .Mark(n) {
@@ -507,6 +512,8 @@ priv fn input(mut app: App, mut c: Canvas, event: i32, a: i32, b: i32) -> bool n
             } else if c.pressed.action == now.action {
                 if now.action is .TrackMenu(_) { c.anchor_x = a; c.anchor_y = b }
                 execute(mut app, now.action, c.w >= 1100 && app.style.values[10] != 0)
+                // A drag selects the link's text; a plain click follows it.
+                if now.action is .Link(i) { if i < c.links.len() && c.picked.anchor == c.picked.head { follow_link(mut app, c.links[i].target.clone()) } }
             }
             c.pressed = Hit {}
         }
@@ -516,6 +523,11 @@ priv fn input(mut app: App, mut c: Canvas, event: i32, a: i32, b: i32) -> bool n
             app.qscroll = std.num.clamp(app.qscroll - a * 2 / 3, 0, c.max_queue)
         } else { app.scroll = std.num.clamp(app.scroll - a * 2 / 3, 0, c.max_scroll) }
     } else if event == 6 {
+        if b != 0 && a == 67 && c.picked.page == app.page && !picked_text(c.picked).is_empty() {
+            if Desktop.copy_link(std.sys.utf8_to_utf16_nul(picked_text(c.picked))) != 0 { notify(mut app, "Copied") }
+            else { app.error = "Could not access the clipboard." }
+            return true
+        }
         if b == 0 && (app.social.editor || app.sync.input || app.picker.input || app.upload.field.is_some() || app.editing || app.browse.filtering || app.editing_color.is_some()) &&
             a != 8 && a != 9 && a != 13 && a != 27 && a != 35 && a != 36 && a != 37 && a != 39 && a != 46 { return false }
         keyboard(mut app, a, b != 0)
@@ -649,7 +661,7 @@ pub fn main() -> u8 {
                 }
                 request_visible_media(mut app, canvas)
                 let over = target(canvas).action
-                Desktop.action(if over is .QueueDrag(_) { 9 } else if over == .None { 5 } else if over is .Search | .SearchFocus | .Filter | .WriteComment(_) | .MessageEdit | .SetName | .UploadField(_) { 7 } else { 6 })
+                Desktop.action(if over is .QueueDrag(_) { 9 } else if canvas.pressed.action is .TextAt(_) { 7 } else if over == .None { 5 } else if over is .TextAt(_) | .Search | .SearchFocus | .Filter | .WriteComment(_) | .MessageEdit | .SetName | .UploadField(_) { 7 } else { 6 })
             }
         }
         if app.playing && !app.streaming { app.prefs.position = audio_position() }

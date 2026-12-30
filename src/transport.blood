@@ -216,6 +216,8 @@ priv fn redraw_player(c: Canvas, app: App, previous: u64) -> bool needs { Deskto
 priv fn draw(mut c: Canvas, app: App) needs { Desktop } {
     c.hits.clear()
     c.list_rows.clear()
+    c.links.clear()
+    c.blocks.clear()
     c.waves.clear()
     Desktop.artwork_offline(if app.offline { 1 } else { 0 })
     c.composer = Hit {}

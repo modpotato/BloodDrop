@@ -9,3 +9,4 @@
 native/webview2/** linguist-vendored -text -whitespace
 assets/** linguist-generated
 docs/** linguist-documentation
+native/*.inc linguist-language=C

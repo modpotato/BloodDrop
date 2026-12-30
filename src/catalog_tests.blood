@@ -1,0 +1,69 @@
+namespace blooddrop
+
+test "blank or placeholder uploader names use the public handle, including old saved tracks" {
+    let link = "https://soundcloud.com/example/track"
+    assert artist_text("⠀", link) == "@example"
+    assert artist_text("SoundCloud", link) == "@example"
+    assert artist_text("Artist", link) == "Artist"
+    assert artist_text("SoundCloud", "https://invalid.example/example/track") == "SoundCloud"
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".local/library")?
+        let song = Remote { id: 41, title: "One", url: link, artist: "SoundCloud", duration: 24000, art: false, liked: false, recent: false, feed: false }
+        std.sys.write_text(".local/library/index.json", std.json.encode(Snapshot { name: "Tester", tracks: [song] }))?
+        let app = restore_profile(0)
+        assert app.songs[0].artist == "@example"
+    }
+}
+
+test "track and profile hydration require the requested identity and never verify a session" {
+    provide { Desktop } {
+        let t = Track { id: 5, title: "Song", artist: "Artist", url: "https://soundcloud.com/artist/song" }
+        let app = App { web_user: 15, home: Discovery { handle: "artist" }, songs: [t] }
+        let html = std.bytes.of_str(r#"<script>window.__sc_hydration = [{"hydratable":"user","data":{"id":12,"permalink":"artist","avatar_url":"https://i1.sndcdn.com/avatars-one-large.jpg"}},{"hydratable":"sound","data":{"id":8,"description":"wrong"}},{"hydratable":"sound","data":{"id":5,"title":"Song","permalink_url":"https://soundcloud.com/artist/song","description":"right","likes_count":7,"user":{"permalink":"artist","username":"⠀","track_count":3},"artwork_url":"https://i1.sndcdn.com/artworks-123-large.jpg"}}];</script>"#)
+        catalog_page(mut app, html, .None)
+        assert app.home.avatar.is_empty() && !app.verified
+        app.web_user = 12
+        app.home.handle = "other"
+        catalog_page(mut app, html, .None)
+        assert app.home.avatar.is_empty() && !app.verified
+        app.home.handle = "artist"
+        catalog_page(mut app, html, .None)
+        assert app.home.avatar.ends_with("avatars-one-t200x200.jpg") && !app.verified
+        catalog_page(mut app, html, .Some(0))
+        assert app.songs[0].artist == "@artist"
+        assert app.detail.description == "right" && app.detail.uploads == 3
+        assert app.detail.art.ends_with("-t500x500.jpg")
+        assert app.jobs[WAVEFORM] == 0 && app.jobs[COMMENTS] == 0
+        if song_stats(app, 0) is .Some(stat) { assert stat.likes == 7 } else { assert false }
+    }
+}
+
+test "waveform inputs are bounded and comments can only seek within the requested track" {
+    assert wave_link("https://wave.sndcdn.com/Ab-32_a.json")
+    assert !wave_link("https://wave.sndcdn.com/a.json?key=x")
+    assert !wave_link("https://wave.sndcdn.com/../a.json")
+    assert !wave_link("https://wave.sndcdn.com.example/a.json")
+    assert !wave_link("https://wave.sndcdn.com/a.mp3")
+    let result = samples(std.bytes.of_str(r#"{"samples":[0,50,100]}"#))?
+    assert result.len() == 3 && result[0] == 0 && result[1] == 127 && result[2] == 255
+    assert samples(std.bytes.of_str(r#"{"samples":[0]}"#))?[0] == 0
+    provide { Desktop } {
+        let data = std.bytes.of_str(r#"{"collection":[{"track_id":8,"timestamp":3,"body":"wrong","user":{}},{"track_id":5,"timestamp":32000,"body":"first","user":{"username":"one"}},{"track_id":5,"timestamp":99999,"body":"untimed","user":{"username":"⠀","permalink":"two"}},{"track_id":5,"body":"other","user":{"username":"three"}}]}"#)
+        let comments = discussion(data, 5, 60000)?
+        assert comments.len() == 3 && comments[0].at == .Some(32000)
+        assert comments[1].name == "@two" && comments[1].at.is_none() && comments[2].at.is_none()
+    }
+}
+
+test "public uploads have their own shelf and related tracks stay out of the library" {
+    let app = App { web_user: 13, home: Discovery { handle: "artist" } }
+    let t = Track { id: 5, title: "Song", artist: "Artist", url: "https://soundcloud.com/artist/song" }
+    let other = Track { id: 8, title: "Other", artist: "Other", url: "https://soundcloud.com/other/song" }
+    merge_web_tracks(mut app, [t.clone()], 15)
+    app.detail.id = 5
+    merge_related(mut app, [t.clone(), other.clone(), other.clone()])
+    assert app.detail.related.len() == 1 && app.songs.len() == 2
+    assert rows(app, .Library).len() == 1 && section_tiles(app, 1).is_empty()
+    assert section_tiles(app, 11).len() == 1 && tile_action(app, .Song(0)) == .Go(.Detail(0))
+    assert rows(app, .History).is_empty() && !app.verified
+}

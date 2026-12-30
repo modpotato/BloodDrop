@@ -1,0 +1,164 @@
+namespace blooddrop
+
+priv struct UploadDraft {
+    name: str = ""
+    size: u64 = 0
+    inputs: Vec<Draft> = Vec.filled(3, Draft {})
+    field: Option<u64> = .None
+    hidden: bool = true
+    published: u64 = 0
+    progress: i32 = 0
+}
+
+priv fn make_upload(name: str, size: u64) -> UploadDraft {
+    let draft = UploadDraft { name: name.clone(), size }
+    let pieces = name.split(".")
+    let ext = pieces[pieces.len() - 1]
+    let end = if pieces.len() > 1 { name.len() - ext.len() - 1 } else { name.len() }
+    let title = name[0..end].trim()
+    if text_count(title) > 100 {
+        let clipped = ""
+        for ch in title.chars() {
+            if text_count(clipped) == 100 { break }
+            std.text.push_char(mut clipped, ch)
+        }
+        title = move clipped
+    }
+    draft.inputs[0] = Draft { text: title.clone(), caret: title.len() }
+    draft.field = .Some(0)
+    move draft
+}
+
+priv fn select_upload(mut app: App) needs { Desktop } {
+    if account_required(mut app) { return }
+    let name: Vec<u16> = Vec.filled(1024, 0)
+    let size: u64 = 0
+    let len = Desktop.select_upload(app.profile, app.web_user, mut name, 1024, mut size)
+    if len < 0 { app.error = "Choose a readable local audio file under 4 GB."; return }
+    if len == 0 { return }
+    let title = std.sys.utf16_slice_to_utf8(name[0..len.to_u64()]) ?? ""
+    if title.is_empty() || size == 0 { app.error = "Choose a valid audio file."; return }
+    app.upload = make_upload(title, size)
+}
+
+priv fn publish_track(mut app: App) needs { Desktop } {
+    if app.page != .Upload || app.social.op != 0 || app.upload.published != 0 || app.upload.size == 0 || app.upload.name.is_empty() { return }
+    let title = app.upload.inputs[0].text.trim()
+    if title.is_empty() || text_count(title) > 100 {
+        app.error = "Give the track a title between 1 and 100 characters."
+        return
+    }
+    let owner = app.web_user
+    if submit_change(mut app, PUBLISH, owner) { app.upload.field = .None; app.upload.progress = 0 }
+}
+
+priv fn upload_receipt(data: [u8], owner: u64, hidden: bool) -> u64 {
+    let obj = std.json.Cursor.new(data)
+    let key = resource_id(obj, "tracks")
+    if owner == 0 || key == 0 || key >= LOCAL_BASE { return 0 }
+    let account = if (try obj.field("user")) is .Ok(user) { resource_id(user, "users") } else { obj.u64_or("user_id", 0) ?? 0 }
+    if account != owner || (obj.u64_or("user_id", owner) ?? 0) != owner { return 0 }
+    let expected = if hidden { "private" } else { "public" }
+    if (obj.str_or("sharing", "") ?? "") != expected { return 0 }
+    key
+}
+
+priv fn upload_input(mut c: Canvas, app: App, i: u64, x: i32, y: i32, w: i32, label: str, hint: str) needs { Desktop } {
+    let draft = app.upload.inputs[i]
+    let focus = app.upload.field == .Some(i)
+    let over = app.social.op != PUBLISH && hit(mut c, x, y + 27, w, 40, .UploadField(i))
+    text(x, y, w - 91, 22, 13, 1, SOFT, label)
+    if focus { right(x + w - 91, y, 89, 22, 12, MUTED, "${text_count(draft.text)} / ${if i == 2 { 500u64 } else { 100u64 }}") }
+    Desktop.box(x, y + 27, w, 40, 8, if focus { RED } else if over { SOFT } else { BORDER })
+    Desktop.box(x + 1, y + 28, w - 2, 38, 7, PANEL)
+    if draft.text.is_empty() { text(x + 17, y + 27, w - 30, 40, 14, 0, MUTED, hint) }
+    if focus { paint_field(x + 13, y + 29, w - 27, 36, 14, draft.text, draft.caret, draft.select_all) }
+    else if !draft.text.is_empty() { text(x + 13, y + 27, w - 26, 40, 14, 0, WHITE, draft.text) }
+}
+
+priv fn upload_page(mut c: Canvas, app: App, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let width = std.num.min(w, 908)
+    let left = x + (w - width) / 2
+    let top = y + 9
+    let sending = app.social.op == PUBLISH
+    text(left, top, width - 195, 40, 27, 2, WHITE, "Upload a track")
+    if app.web_user > 0 {
+        portrait(left + width - 188, top + 3, 34, avatar(app))
+        text(left + width - 143, top + 1, 142, 36, 14, 1, SOFT, "@${app.home.handle}")
+    }
+    top += 66
+    if app.upload.published != 0 {
+        Desktop.shade(left, top, width, 182, 14, CARD_LEFT, CARD_RIGHT)
+        Desktop.glyph(left + 57, top + 57, 38, I_CIRCLE_CHECK, RED)
+        text(left + 102, top + 26, width - 131, 32, 20, 2, WHITE, app.upload.inputs[0].text)
+        let status = if app.upload.hidden { "Private" } else { "Public" }
+        let stage = if index_of(app, app.upload.published) is .Some(n) {
+            if can_play_upload(app, n) { "Ready to play" } else { "Accepted by SoundCloud" }
+        } else { "Accepted by SoundCloud for processing" }
+        text(left + 102, top + 63, width - 131, 24, 14, 0, SOFT, "$status   ·   $stage")
+        fill_button(mut c, left + 103, top + 112, 174, I_PLUS, "Upload another", .DiscardUpload)
+        if index_of(app, app.upload.published) is .Some(n) {
+            muted_button(mut c, left + 286, top + 112, 142, I_AUDIO_LINES, "View track", .Go(.Detail(n)))
+        } else if !app.upload.hidden {
+            muted_button(mut c, left + 286, top + 112, 142, I_USER, "View profile", .Go(.Profile))
+        }
+        if !app.api && !app.offline { return top + 215 - y + upload_list(mut c, app, left, top + 215, width) }
+        return top + 215 - y
+    }
+    if app.offline { return top - y + content_message(mut c, left, top, width, I_CLOUD_OFF, "You’re offline", "Connect to send a track to SoundCloud.", "Go online", .Offline) }
+    if app.web_user == 0 { return top - y + content_message(mut c, left, top, width, I_UPLOAD, "Share your music", "Connect your SoundCloud account to upload a track.", "Sign in", .Go(.Accounts)) }
+    if app.upload.name.is_empty() {
+        let cx = left + width / 2
+        let hot = hit(mut c, left, top, width, 256, .ChooseUpload)
+        Desktop.box(left, top, width, 256, 14, if hot { RED } else { BORDER })
+        Desktop.shade(left + 1, top + 1, width - 2, 254, 13, PANEL, CARD_RIGHT)
+        Desktop.box(cx - 29, top + 32, 58, 58, 29, SURFACE)
+        Desktop.glyph(cx, top + 61, 26, I_UPLOAD, RED)
+        center(left + 26, top + 103, width - 52, 31, 20, 2, WHITE, "Choose an audio file")
+        center(left + 10, top + 138, width - 20, 23, 14, 0, MUTED, "WAV, FLAC, MP3, AIFF, OGG, M4A, AAC or WMA")
+        fill_button(mut c, cx - 78, top + 181, 156, I_FOLDER_OPEN, "Choose file", .ChooseUpload)
+        top += 281
+        if !app.api { return top - y + upload_list(mut c, app, left, top, width) }
+        title_line(mut c, left, top, width, "Before uploading", I_HEADPHONES, .None)
+        text(left, top + 49, width, 25, 14, 0, SOFT, "Use a lossless source when you have one. Upload only music you have permission to share.")
+        text(left, top + 76, width, 25, 14, 0, MUTED, "New uploads are private unless you choose to make them public.")
+        return top + 121 - y
+    }
+    Desktop.shade(left, top, width, 86, 11, CARD_LEFT, CARD_RIGHT)
+    Desktop.glyph(left + 36, top + 43, 25, I_FILE_AUDIO_2, RED)
+    text(left + 68, top + 15, width - 206, 30, 16, 1, WHITE, app.upload.name)
+    let bytes = app.upload.size
+    let size = if bytes < 1048576 { "${(bytes + 1023) / 1024} KB" } else { "${bytes / 1048576}.${(bytes * 10 / 1048576) % 10} MB" }
+    text(left + 68, top + 46, width - 202, 23, 13, 0, SOFT, size)
+    if !sending { muted_button(mut c, left + width - 138, top + 26, 122, I_FOLDER_OPEN, "Change", .ChooseUpload) }
+    top += 110
+    upload_input(mut c, app, 0, left, top, width, "Title", "Track title")
+    upload_input(mut c, app, 1, left, top + 86, width, "Genre", "Add a genre")
+    upload_input(mut c, app, 2, left, top + 172, width, "Description", "Tell listeners about your track")
+    top += 256
+    setting(mut c, left, top, width, if app.upload.hidden { "Private track" } else { "Public track" }, app.upload.hidden, if sending { .None } else { .UploadPrivacy })
+    text(left, top + 41, width, 23, 13, 0, MUTED, if app.upload.hidden { "Only people you share it with can listen." } else { "Anyone can listen on SoundCloud." })
+    top += 88
+    if sending {
+        let status = if app.api {
+            if app.upload.progress > 0 { "Sending to SoundCloud   ·   ${app.upload.progress}%" } else { "Connecting to SoundCloud…" }
+        } else { match app.upload.progress {
+            1 => "Preparing your upload…", 2 => "Checking the audio file…", 3 => "Sending audio to SoundCloud…",
+            4 => "Saving track details…", 5 => "Confirming track privacy…", _ => "Checking your account…"
+        } }
+        text(left, top, width, 27, 14, 1, SOFT, status)
+        if app.api {
+            Desktop.box(left, top + 35, width, 5, 3, TRACK_BASE)
+            Desktop.box(left, top + 35, width * app.upload.progress / 100, 5, 3, PROGRESS)
+        } else {
+            let part = (width - 32) / 5
+            for i in 0..5i32 {
+                Desktop.box(left + (part + 8) * i, top + 35, part, 5, 2, if i < app.upload.progress { PROGRESS } else { TRACK_BASE })
+            }
+        }
+    } else {
+        muted_button(mut c, left, top, 123, I_X, "Discard", .DiscardUpload)
+        fill_button(mut c, left + width - 217, top, 217, I_UPLOAD, if app.upload.hidden { "Upload privately" } else { "Publish publicly" }, .Publish)
+    }
+    top + 61 - y
+}

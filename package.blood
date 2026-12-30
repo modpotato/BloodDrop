@@ -1,0 +1,23 @@
+Package {
+    name: "blooddrop"
+    src: "src"
+    version: "0.1.0"
+    windows: Windows {
+        icon: "packaging/BloodDrop.ico"
+        product: "BloodDrop"
+        description: "BloodDrop for Windows"
+        company: "modpotato"
+        copyright: "Copyright (c) 2026 modpotato and BloodDrop contributors"
+    }
+    entry: "blooddrop.main"
+    caps: [.Fs]
+    test_caps: [.Fs, .Env, .Stdio, .Process]
+    ffi: Ffi {
+        symbols: ["bd_*", "mciSendStringW"]
+        windows: Link {
+            c_sources: ["native/window.c", "native/paint.c", "native/soundcloud.c", "native/stream.c", "native/resolve.c", "native/accounts.c", "native/art.c", "native/catalog.c"]
+            libs: ["user32", "gdi32", "gdiplus", "msimg32", "shell32", "dwmapi", "comdlg32", "shlwapi", "winmm", "winhttp", "ole32", "uuid", "runtimeobject"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

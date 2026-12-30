@@ -1,0 +1,412 @@
+namespace blooddrop
+
+// Keep credentials, request URLs and private data out of the saved library.
+@derive(std.Json)
+priv struct Remote {
+    id: u64, title: str, artist: str, duration: u64, url: str,
+    art: bool, liked: bool, recent: bool, feed: bool, artwork: str = ""
+    created: str = "", genre: str = "", portrait: str = "", uploader: u64 = 0, wave: str = ""
+    repost_by: str = "", repost_handle: str = ""
+}
+
+@derive(std.Json)
+priv struct Snapshot { name: str, tracks: Vec<Remote> }
+
+@derive(std.Json)
+priv struct Card {
+    group: str, title: str, caption: str, url: str, image: u64, ids: Vec<u64>,
+    followers: u64, uploads: u64, artwork: str = "", jacket: u64 = 0
+    source: u64 = 0, system: str = "", creator: str = "", album: bool = false, total: u64 = 0, verified: bool = false
+}
+
+@derive(std.Json, Copy)
+priv struct Stats { id: u64, plays: u64, likes: u64, comments: u64, reposts: u64 }
+
+@derive(std.Json)
+priv struct Discovery {
+    handle: str = "", cards: Vec<Card> = [], stats: Vec<Stats> = [], avatar: str = ""
+    feed: Vec<u64> = [], likes: Vec<u64> = [], recent: Vec<u64> = []
+    reposts: Vec<u64> = []
+    liked_sets: Vec<u64> = []
+    liked_mixes: Vec<str> = []
+    reposted_sets: Vec<u64> = []
+    liked_ids: Vec<u64> = []
+    following_ids: Vec<u64> = []
+    ids_complete: bool = false
+    likes_total: u64 = 0
+}
+
+@derive(std.Json)
+priv struct Session {
+    files: Vec<str> = []
+    saved_tracks: Vec<Remote> = []
+    likes: Vec<u64> = []
+    unlikes: Vec<u64> = []
+    history: Vec<u64> = []
+    queue: Vec<u64> = []
+    cursor: u64 = 0
+    position: u64 = 0
+    volume: u64 = 65
+    repeat: u64 = 0
+}
+
+priv const LOCAL_BASE: u64 = 9000000000000000000
+priv const FILE_BASE: u64 = 9100000000000000000
+
+priv struct Track {
+    id: u64, title: str, artist: str, duration: u64 = 0,
+    url: str = "", path: str = "", cover: str = "", local_cover: str = "",
+    liked: bool = false, recent: bool = false, feed: bool = false,
+    peaks: Vec<u8> = [], stats: Option<Stats> = .None, transient: bool = false
+    wave_url: str = "", waveform: Vec<u8> = [], wave_failed: bool = false
+    metadata_requested: bool = false
+    private_upload: bool = false
+    owner_stream: bool = false
+    private_note: str = ""
+    commentable: bool = true
+    created: str = "", genre: str = "", portrait: str = "", uploader: u64 = 0
+    repost_by: str = "", repost_handle: str = ""
+}
+
+@derive(Copy, Eq)
+priv enum Page {
+    Home, Feed, Likes, History, Files, Search, Detail(u64), Library, Profile, Queue, Cloud,
+    Discover(u64), Playlists, Stations, Following, Suggested, Insights, Keys, Settings, Accounts, Appearance,
+    Creator(u64, u64), Results(u64, u64), Audience(u64, u64), PickSet(u64), OwnSet(u64), Albums, Notifications, Messages, Conversation(u64), Upload, Share(u64)
+}
+
+priv struct App {
+    look: Appearance = Appearance { mode: 0, custom: preset(0) }
+    style: Style = preset(0)
+    editing_color: Option<u64> = .None
+    hex_input: str = ""
+    user: str = ""
+    profile: u64 = 0
+    web_user: u64 = 0
+    api: bool = false
+    api_verified: bool = false
+    standby: bool = false
+    client: str = ""
+    social: Social = Social {}
+    sync: AccountSync = AccountSync {}
+    picker: Picker = Picker {}
+    upload: UploadDraft = UploadDraft {}
+    flash: str = ""
+    flash_until: u64 = 0
+    jobs: Vec<u64> = Vec.filled(32, 0)
+    browse: Browse = Browse {}
+    back_scroll: Vec<i32> = []
+    forward_scroll: Vec<i32> = []
+    detail: TrackPage = TrackPage {}
+    reconnect: bool = false
+    web_key: u64 = 0
+    web_mode: i32 = 0
+    verified: bool = false
+    deferred: Vec<WebBatch> = []
+    received: Vec<i32> = []
+    stage: i32 = 0
+    due: u64 = 0
+    requested_card: u64 = 0
+    accounts: Vec<Account> = []
+    show_queue: bool = false
+    songs: Vec<Track> = []
+    prefs: Session = Session {}
+    page: Page = .Home
+    back: Vec<Page> = []
+    forward: Vec<Page> = []
+    query: str = ""
+    editing: bool = false
+    search_edit: Draft = Draft {}
+    scroll: i32 = 0
+    qscroll: i32 = 0
+    menu: i32 = 0
+    menu_song: u64 = 0
+    offsets: Vec<u64> = Vec.filled(17, 0)
+    home: Discovery = Discovery {}
+    wave: bool = false
+    glass: bool = true
+    playing: bool = false
+    streaming: bool = false
+    buffering: bool = false
+    offline: bool = false
+    recorded: bool = false
+    resolving: i32 = 0
+    loaded: bool = false
+    muted: bool = false
+    original: Vec<u64> = []
+    error: str = ""
+    length: u64 = 0
+    cloud: Cloud = Cloud {}
+}
+
+priv fn time_label(ms: u64) -> str {
+    let seconds = ms / 1000 % 60
+    let pad = if seconds < 10 { "0" } else { "" }
+    "${ms / 60000}:$pad$seconds"
+}
+
+// The player always points at a track. This blank one stands in until a real one is queued.
+priv fn idle_track() -> Track { Track { id: LOCAL_BASE, title: "Nothing playing", artist: "Choose a track" } }
+
+priv fn local_file(i: u64, path: str) -> Track {
+    let name = std.path.file_name(path.replace("\\", "/")) ?? "Local track"
+    let title = if name.len() > 4 { name[0..name.floor_char_boundary(name.len() - 4)].clone() } else { name.clone() }
+    Track { id: FILE_BASE + i, title: move title, artist: "Local audio", path: path.clone() }
+}
+
+priv fn index_of(app: App, id: u64) -> Option<u64> {
+    for i in 0..app.songs.len() { if app.songs[i].id == id { return .Some(i) } }
+    .None
+}
+
+priv fn current(app: App) -> u64 {
+    index_of(app, app.prefs.queue[app.prefs.cursor]) ?? 0
+}
+
+priv fn first_playable(app: App, list: Vec<u64>) -> Option<u64> {
+    for n in list { if playable(app, n) { return .Some(n) } }
+    .None
+}
+
+priv fn can_stream(t: Track) -> bool {
+    !t.private_upload && t.id > 0 && t.id < LOCAL_BASE && public_link(t.url)
+}
+
+priv fn can_like(app: App, n: u64) -> bool {
+    if n >= app.songs.len() { return false }
+    let t = app.songs[n]
+    if t.private_upload { return false }
+    if t.id >= LOCAL_BASE || app.web_user == 0 { return true }
+    if t.uploader > 0 { return t.uploader != app.web_user }
+    app.home.handle.is_empty() || track_handle(t) != app.home.handle
+}
+
+priv fn playable(app: App, n: u64) -> bool {
+    !app.songs[n].path.is_empty() || (!app.offline && (can_stream(app.songs[n]) || can_play_upload(app, n)))
+}
+
+priv fn has_like(app: App, n: u64) -> bool {
+    let t = app.songs[n]
+    if app.web_user != 0 && t.id < LOCAL_BASE {
+        if app.home.ids_complete { return app.home.liked_ids.contains(t.id) }
+        return t.liked || app.home.liked_ids.contains(t.id)
+    }
+    app.prefs.likes.contains(t.id) || (t.liked && !app.prefs.unlikes.contains(t.id))
+}
+
+priv fn without(ids: Vec<u64>, id: u64) -> Vec<u64> {
+    ids.filter { item => item != id }
+}
+
+priv fn toggle_like(mut app: App, n: u64) {
+    let liked = has_like(app, n)
+    let id = app.songs[n].id
+    app.prefs.likes = without(app.prefs.likes, id)
+    app.prefs.unlikes = without(app.prefs.unlikes, id)
+    if liked && app.songs[n].liked { app.prefs.unlikes.push(id) }
+    if !liked && !app.songs[n].liked { app.prefs.likes.push(id) }
+}
+
+priv fn filterable(page: Page) -> bool {
+    page is .Library | .Likes | .History | .Files | .Share(_)
+}
+
+// The player and the list must agree on the current view. Library counters,
+// Home shelves and sync state always use the original, unfiltered collection.
+priv fn visible_rows(app: App, page: Page) -> Vec<u64> {
+    let list = rows(app, page)
+    if page != app.page || !filterable(page) || app.browse.filter_page != page { return move list }
+    let term = std.text.ascii_lower_str(app.browse.filter.text.trim())
+    let out = if term.is_empty() { move list } else {
+        list.filter { i => std.text.ascii_lower_str("${app.songs[i].title} ${app.songs[i].artist}").contains(term) }
+    }
+    if app.browse.order != 0 {
+        let by = app.browse.order
+        if by == 3 { out.sort_by { a, b => app.songs[b].duration.cmp(app.songs[a].duration) } }
+        else {
+            let keys: Map<u64, str> = Map.new()
+            for n in out { keys.insert(n, std.text.ascii_lower_str(if by == 1 { app.songs[n].title } else { app.songs[n].artist })) }
+            out.sort_by { a, b => (keys.get_cloned(a) ?? "").cmp(keys.get_cloned(b) ?? "") }
+        }
+    }
+    move out
+}
+
+priv fn rows(app: App, page: Page) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if page is .Creator(p, tab) { return creator_rows(app, p, tab) }
+    if page is .OwnSet(id) { return if id == app.sync.playlist { app.sync.playlist_tracks.clone() } else { [] } }
+    if page is .Audience(_, 2) { return app.detail.related.clone() }
+    if page is .Results(q, tab) { return app.browse.queries[q].tabs[tab].songs.clone() }
+    if page == .Cloud { return app.cloud.results.clone() }
+    if page is .Discover(k) {
+        let index: Map<u64, u64> = Map.new()
+        let seen: Set<u64> = Set.new()
+        for n in 0..app.songs.len() { index.insert(app.songs[n].id, n) }
+        for id in app.home.cards[k].ids {
+            if index.lookup(id) is .Some(n) { if seen.insert(n) { out.push(n) } }
+        }
+        return move out
+    }
+    if page is .Queue {
+        if app.standby { return move out }
+        let index: Map<u64, u64> = Map.new()
+        for n in 0..app.songs.len() { index.insert(app.songs[n].id, n) }
+        for id in app.prefs.queue { if index.lookup(id) is .Some(n) { out.push(n) } }
+        return move out
+    }
+    let included: Set<u64> = Set.new()
+    let liked: Set<u64> = Set.new()
+    if app.web_user != 0 && (page == .Likes || page == .Library) {
+        for id in app.home.liked_ids { let _ = liked.insert(id) }
+    }
+    if page == .History || (app.web_user > 0 && page is .Likes | .Feed) {
+        let index: Map<u64, u64> = Map.new()
+        for n in 0..app.songs.len() { index.insert(app.songs[n].id, n) }
+        if page == .History {
+            for id in app.prefs.history {
+                if index.lookup(id) is .Some(n) { if included.insert(n) { out.push(n) } }
+            }
+        }
+        if app.web_user > 0 {
+            let ordered = match page { .Likes => app.home.likes, .History => app.home.recent, _ => app.home.feed }
+            for id in ordered {
+                if index.lookup(id) is .Some(n) {
+                    if (page != .Likes || liked.contains(id) || (!app.home.ids_complete && app.songs[n].liked)) && included.insert(n) { out.push(n) }
+                }
+            }
+            if page == .Likes {
+                for id in app.home.liked_ids {
+                    if index.lookup(id) is .Some(n) { if included.insert(n) { out.push(n) } }
+                }
+            }
+        }
+    }
+    let term = if page == .Search { std.text.ascii_lower_str(app.query.trim()) } else { "" }
+    for i in 0..app.songs.len() {
+        let t = app.songs[i]
+        if t.private_upload || t.id == LOCAL_BASE { continue }
+        let favorite = if page != .Likes && page != .Library { false }
+            else if app.web_user != 0 && t.id < LOCAL_BASE { liked.contains(t.id) || (!app.home.ids_complete && t.liked) }
+            else { has_like(app, i) }
+        let keep = match page {
+            .Feed => t.feed,
+            .Files => t.id >= FILE_BASE,
+            .History => t.recent,
+            .Likes => favorite,
+            .Search => (app.web_user == 0 || t.id < LOCAL_BASE || t.id >= FILE_BASE) &&
+                (term.is_empty() || std.text.ascii_lower_str("${t.title} ${t.artist}").contains(term)),
+            .Library => (t.id < LOCAL_BASE && (!t.transient || favorite || app.prefs.history.contains(t.id))) || t.id >= FILE_BASE,
+            _ => false,
+        }
+        if keep && !included.contains(i) { out.push(i) }
+    }
+    move out
+}
+
+priv fn restore_profile(profile: u64) -> App needs { std.sys.Fs } {
+    let dir = profile_dir(profile)
+    let data = std.sys.Fs.read_text("$dir/library/index.json") ?? ""
+    let library = std.json.decode<Snapshot>(data) ?? Snapshot { name: "", tracks: [] }
+    let saved = std.sys.Fs.read_text("$dir/session.json") ?? ""
+    let app = App { profile, prefs: std.json.decode<Session>(saved) ?? Session {}, user: library.name.replace("⠀", "").trim() }
+    app.web_user = std.num.parse_u64(std.sys.Fs.read_text("$dir/web.txt") ?? "") ?? 0
+    app.api = app.web_user != 0 && (std.sys.Fs.exists("$dir/api.txt") ?? false)
+    app.look = read_appearance()
+    update_style(mut app)
+    let home_data = std.sys.Fs.read_text("$dir/library/home.json") ?? ""
+    app.home = std.json.decode<Discovery>(home_data) ?? Discovery {}
+    for i in 0..app.home.cards.len() {
+        let source = artwork_url(app.home.cards[i].artwork)
+        app.home.cards[i].artwork = move source
+    }
+    if app.user.is_empty() { app.user = app.home.handle.clone() }
+    let theme = std.sys.Fs.read_text(".local/player.txt") ?? ""
+    app.wave = theme.contains("wave")
+    app.glass = !theme.contains("opaque")
+    app.offline = theme.contains("offline")
+    let extras = std.mem.take(mut app.prefs.saved_tracks)
+    for r in move extras { library.tracks.push(move r) }
+    let known: Set<u64> = Set.new()
+    for r in library.tracks {
+        if r.id == 0 || r.id >= LOCAL_BASE || !known.insert(r.id) { continue }
+        let stem = "$dir/library/${r.id}"
+        let clip = "$stem.mp3"
+        let playable = std.sys.Fs.exists(clip) ?? false
+        let thumb = artwork_url(r.artwork)
+        app.songs.push(Track {
+            id: r.id, title: r.title.clone(), artist: artist_text(r.artist, r.url), duration: r.duration,
+            url: r.url.clone(), liked: r.liked, recent: r.recent, feed: r.feed,
+            created: r.created.clone(), genre: r.genre.clone(), portrait: artwork_url(r.portrait), uploader: r.uploader,
+            wave_url: if wave_link(r.wave) { r.wave.clone() } else { "" },
+            repost_by: r.repost_by.clone(), repost_handle: if valid_artist(r.repost_handle) { r.repost_handle.clone() } else { "" },
+            cover: if r.art && thumb.is_empty() { "$stem.jpg" } else { thumb.clone() },
+            local_cover: if r.art && !thumb.is_empty() { "$stem.jpg" } else { "" },
+            path: if playable { clip.clone() } else { "" },
+            peaks: if playable { std.sys.Fs.read("$stem.peaks") ?? [] } else { [] }
+        })
+    }
+    for i in 0..app.prefs.files.len() {
+        app.songs.push(local_file(i, app.prefs.files[i]))
+    }
+    app.songs.push(idle_track())
+    // Ids from LOCAL_BASE up to FILE_BASE belonged to sample tracks that no longer ship.
+    app.prefs.history = app.prefs.history.filter { id => id < LOCAL_BASE || id >= FILE_BASE }
+    app.prefs.likes = app.prefs.likes.filter { id => id < LOCAL_BASE || id >= FILE_BASE }
+    app.prefs.unlikes = app.prefs.unlikes.filter { id => id < LOCAL_BASE || id >= FILE_BASE }
+    app.prefs.volume = std.num.min(app.prefs.volume, 100)
+    app.prefs.repeat = app.prefs.repeat % 3
+    let queue: Vec<u64> = []
+    let active = app.prefs.queue.get_cloned(app.prefs.cursor) ?? 0
+    let cursor: u64 = 0
+    let playable_ids: Set<u64> = Set.new()
+    for i in 0..app.songs.len() { if playable(app, i) { let _ = playable_ids.insert(app.songs[i].id) } }
+    let added: Set<u64> = Set.new()
+    for id in app.prefs.queue {
+        if playable_ids.contains(id) && added.insert(id) {
+            if id == active { cursor = queue.len() }
+            queue.push(id)
+        }
+    }
+    if queue.is_empty() {
+        for song in app.songs {
+            if song.id < LOCAL_BASE && (!song.path.is_empty() || (!app.offline && can_stream(song))) { queue.push(song.id) }
+        }
+        if queue.is_empty() {
+            for song in app.songs { if song.id >= FILE_BASE && !song.path.is_empty() { queue.push(song.id) } }
+        }
+        if queue.is_empty() { app.standby = true; queue.push(LOCAL_BASE) }
+    }
+    app.prefs.queue = move queue
+    app.prefs.cursor = cursor
+    if app.prefs.queue[cursor] != active { app.prefs.position = 0 }
+    move app
+}
+
+priv fn save(app: App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(".local")?
+    let dir = profile_dir(app.profile)
+    if app.web_user > 0 { cache_web_library(app)? }
+    let session = app.prefs.clone()
+    if app.standby { session.queue.clear(); session.position = 0; session.cursor = 0 }
+    omit_private_queue(app, mut session)
+    if app.web_user == 0 {
+        // Remember only live selections. The base library, when present, is read-only.
+        let raw = std.sys.Fs.read_text("$dir/library/index.json") ?? ""
+        let original = std.json.decode<Snapshot>(raw) ?? Snapshot { name: "", tracks: [] }
+        let existing: Set<u64> = Set.new()
+        for r in original.tracks { let _ = existing.insert(r.id) }
+        for t in app.songs {
+            if !can_stream(t) || existing.contains(t.id) { continue }
+            if session.likes.contains(t.id) || session.history.contains(t.id) || session.queue.contains(t.id) {
+                session.saved_tracks.push(public_metadata(t))
+            }
+        }
+    }
+    std.sys.write_text("$dir/session.json", std.json.encode(session))?
+    std.sys.write_text(".local/active.txt", "${app.profile}")?
+    let bar = if app.wave { "wave" } else { "line" }
+    let panel = if app.glass { "glass" } else { "opaque" }
+    let preference = if app.offline { "offline" } else { "online" }
+    std.sys.write_text(".local/player.txt", "$bar $panel $preference")?
+}

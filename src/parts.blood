@@ -1,0 +1,277 @@
+namespace blooddrop
+
+priv fn track_menu(mut c: Canvas, app: App) needs { Desktop } {
+    let n = app.menu_song
+    if n >= app.songs.len() { return }
+    let online = public_link(app.songs[n].url)
+    let already = upcoming(app, n)
+    let timed = current(app) == n && app.prefs.position > 0
+    let repost = app.web_user == 0 || app.songs[n].uploader != app.web_user
+    let w = 197
+    let h = if app.songs[n].private_upload { 66 } else if online { 254 + (if timed { 26 } else { 0 }) + (if repost { 26 } else { 0 }) } else { 118 }
+    let x = std.num.clamp(c.anchor_x - 15, 8, c.w - w - 8)
+    let y = std.num.clamp(c.anchor_y + 11, 36, c.bottom - h - 4)
+    c.hits.clear()
+    let _ = hit(mut c, 0, 0, c.w, c.h, .Dismiss)
+    let _ = brand_link(mut c)
+    Desktop.box(x - 4, y + 2, w + 8, h + 6, 14, 0x44000000)
+    Desktop.box(x, y, w, h, 10, BORDER)
+    Desktop.shade(x + 1, y + 1, w - 2, h - 2, 9, MENU, PANEL)
+    option(mut c, x, y + 7, w, "View track", I_WAVES, .Go(.Detail(n)))
+    if app.songs[n].private_upload {
+        option(mut c, x, y + 33, w, "Your uploads", I_UPLOAD, .Go(.Upload))
+        return
+    }
+    option(mut c, x, y + 33, w, "Play next", I_LIST_MUSIC, .PlayNext(n))
+    if already is .Some(i) { option(mut c, x, y + 59, w, "Remove from queue", I_X, .QueueRemove(i)) }
+    else if !app.standby && current(app) == n { option(mut c, x, y + 59, w, "View queue", I_LIST_MUSIC, .Go(.Queue)) }
+    else { option(mut c, x, y + 59, w, "Add to queue", I_LIST_PLUS, .QueueAdd(n)) }
+    if can_like(app, n) { option(mut c, x, y + 85, w, if has_like(app, n) { "Unlike" } else { "Like" }, I_HEART, .Like(n)) }
+    else { option(mut c, x, y + 85, w, "View insights", I_CHART, .Go(.Insights)) }
+    if online {
+        Desktop.box(x + 10, y + 113, w - 20, 1, 0, EDGE)
+        option(mut c, x, y + 117, w, "View artist", I_USER, .Artist(n))
+        option(mut c, x, y + 143, w, "Copy link", I_LINK, .CopyLink(n))
+        option(mut c, x, y + 169, w, "Add to playlist", I_LIST_PLUS, .PickSet(n))
+        option(mut c, x, y + 195, w, "Related tracks", I_RADIO, .Go(.Audience(n, 2)))
+        if repost { option(mut c, x, y + 221, w, if app.home.reposts.contains(app.songs[n].id) { "Undo repost" } else { "Repost" }, I_REPOST, .Repost(n)) }
+        option(mut c, x, y + 221 + if repost { 26 } else { 0 }, w, "Share", I_SEND, .Go(.Share(n)))
+        if timed { option(mut c, x, y + h - 33, w, "Copy link at ${time_label(app.prefs.position)}", I_CLOCK_3, .CopyAt(n)) }
+    }
+}
+
+priv fn width_of(value: str, size: i32, face: i32) -> i32 needs { Desktop } {
+    Desktop.measure(size, face, std.sys.utf8_to_utf16_nul(value))
+}
+
+priv fn paint_field(x: i32, y: i32, w: i32, h: i32, size: i32, value: str, caret: u64, selected: bool) needs { Desktop } {
+    let prefix = std.sys.utf8_to_utf16_nul(value[0..value.floor_char_boundary(std.num.min(value.len(), caret))])
+    Desktop.input(x, y, w, h, size, (prefix.len() - 1).to_i32(), if selected { 1 } else { 0 }, WHITE, std.sys.utf8_to_utf16_nul(value))
+}
+
+priv fn wash(x: i32, y: i32, w: i32, h: i32, r: i32, art: str) needs { Desktop } {
+    if art.is_empty() || Desktop.wash(x, y, w, h, r, std.sys.utf8_to_utf16_nul(art)) == 0 {
+        Desktop.shade(x, y, w, h, r, CARD_LEFT, SELECTED)
+    }
+    Desktop.shade(x, y, w, h, r, 0xd012080e, 0x56130c16)
+}
+
+priv fn muted_button(mut c: Canvas, x: i32, y: i32, w: i32, code: i32, title: str, action: Action) needs { Desktop } {
+    let hot = hit(mut c, x, y, w, 34, action)
+    Desktop.box(x, y, w, 34, 17, if hot { MUTED } else { BORDER })
+    Desktop.box(x + 1, y + 1, w - 2, 32, 16, if hot { HOVER } else { PANEL })
+    if code > 0 {
+        Desktop.glyph(x + 20, y + 17, 16, code, WHITE)
+        text(x + 35, y, w - 44, 34, 13, 1, WHITE, title)
+    } else { center(x + 4, y, w - 8, 34, 13, 1, WHITE, title) }
+}
+
+priv fn fill_button(mut c: Canvas, x: i32, y: i32, w: i32, code: i32, title: str, action: Action) needs { Desktop } {
+    let hot = hit(mut c, x, y, w, 34, action)
+    Desktop.box(x, y, w, 34, 17, if hot { BUTTON_HOT } else { BUTTON })
+    let start = x + std.num.max(10, (w - width_of(title, 13, 1) - 22) / 2)
+    Desktop.glyph(start + 7, y + 17, 15, code, ON_BUTTON)
+    text(start + 22, y, w - (start - x) - 28, 34, 13, 1, ON_BUTTON, title)
+}
+
+priv fn dot_control(mut c: Canvas, cx: i32, cy: i32, size: i32, code: i32, action: Action) needs { Desktop } {
+    let hot = hit(mut c, cx - size / 2, cy - size / 2, size, size, action)
+    Desktop.box(cx - size / 2, cy - size / 2, size, size, size / 2, if hot { HOVER } else { SURFACE })
+    Desktop.glyph(cx, cy, 16, code, if hot { WHITE } else { SOFT })
+}
+
+priv fn inline_link(mut c: Canvas, x: i32, y: i32, w: i32, title: str, action: Action) needs { Desktop } {
+    let over = hit(mut c, x, y, w, 26, action)
+    text(x, y, w - 14, 26, 13, 1, if over { WHITE } else { RED }, title)
+    Desktop.glyph(x + w - 6, y + 14, 13, I_CHEVRON_RIGHT, if over { WHITE } else { RED })
+}
+
+priv fn tab_button(mut c: Canvas, x: i32, y: i32, w: i32, label: str, active: bool, action: Action) needs { Desktop } {
+    let hot = hit(mut c, x - 5, y, w + 10, 41, action)
+    if active { Desktop.box(x, y + 38, w, 3, 1, RED) }
+    center(x, y, w, 37, 14, 1, if active { WHITE } else if hot { WHITE } else { MUTED }, label)
+}
+
+priv fn title_line(mut c: Canvas, x: i32, y: i32, w: i32, title: str, code: i32, more: Action) needs { Desktop } {
+    let left = x
+    if code > 0 {
+        Desktop.glyph(left + 9, y + 16, 16, code, SOFT)
+        left += 25
+    }
+    let space = if more == .None { 0 } else { 68 }
+    text(left, y, w - (left - x) - space, 31, 14, 1, WHITE, title)
+    if more != .None {
+        let hot = hit(mut c, x + w - 62, y, 62, 31, more)
+        right(x + w - 62, y, 61, 31, 12, if hot { WHITE } else { MUTED }, "View all")
+    }
+    Desktop.box(x, y + 34, w, 1, 0, EDGE)
+}
+
+priv fn content_message(mut c: Canvas, x: i32, y: i32, w: i32, code: i32, title: str, caption: str, label: str, action: Action) -> i32 needs { Desktop } {
+    let mid = x + w / 2
+    Desktop.box(mid - 31, y + 27, 62, 62, 31, SURFACE)
+    Desktop.glyph(mid, y + 58, 26, code, RED)
+    center(x, y + 101, w, 32, 20, 1, WHITE, title)
+    center(x + 4, y + 136, w - 8, 25, 14, 0, MUTED, caption)
+    if action != .None {
+        let d = std.num.min(w, width_of(label, 13, 1) + 58)
+        fill_button(mut c, mid - d / 2, y + 178, d, if action == .RetryBrowse { I_REFRESH_CW } else { I_ARROW_RIGHT }, label, action)
+    }
+    if action == .None { 182 } else { 234 }
+}
+
+priv fn skeleton(x: i32, y: i32, w: i32, count: i32) needs { Desktop } {
+    for i in 0..count {
+        let top = y + i * 67
+        Desktop.box(x, top + 7, 49, 49, 8, SURFACE)
+        Desktop.shade(x + 66, top + 14, std.num.min(w - 95, 277 - i % 3 * 40), 13, 4, SURFACE, PANEL)
+        Desktop.box(x + 66, top + 38, std.num.min(w - 95, 127 - i % 2 * 29), 9, 4, SURFACE)
+    }
+}
+
+priv fn more_button(mut c: Canvas, x: i32, y: i32, w: i32, list: Listing, busy: bool) -> i32 needs { Desktop } {
+    if busy {
+        center(x, y + 9, w, 32, 13, 0, MUTED, "Loading…")
+        return 57
+    }
+    if list.next.is_empty() { return 0 }
+    muted_button(mut c, x + (w - 126) / 2, y + 10, 126, I_CHEVRON_DOWN, if list.failed { "Try again" } else { "Load more" }, .MoreResults)
+    62
+}
+
+priv fn artist_button(mut c: Canvas, app: App, p: u64, x: i32, y: i32, w: i32) needs { Desktop } {
+    let a = app.browse.people[p]
+    if a.id == app.web_user && app.web_user > 0 {
+        muted_button(mut c, x, y, w, I_SETTINGS, "Settings", .Go(.Settings))
+    } else if a.id > 0 && !app.offline {
+        let pending = app.social.target == a.id && (app.social.op == FOLLOW || app.social.op == UNFOLLOW)
+        if pending { muted_button(mut c, x, y, w, I_REFRESH_CW, "Saving…", .None) }
+        else if followed(app, a.handle) { muted_button(mut c, x, y, w, I_CHECK_USER, "Following", .Follow(p)) }
+        else { fill_button(mut c, x, y, w, I_FOLLOW, "Follow", .Follow(p)) }
+    } else { muted_button(mut c, x, y, w, I_USER, "Profile", .Person(p)) }
+}
+
+priv fn tiny_action(mut c: Canvas, x: i32, y: i32, w: i32, code: i32, caption: str, active: bool, action: Action) needs { Desktop } {
+    let hot = action != .None && hit(mut c, x, y, w, 29, action)
+    Desktop.box(x, y, w, 29, 6, if hot { HOVER } else { SURFACE })
+    let color = if active { RED } else if hot { WHITE } else { SOFT }
+    let cx = if caption.is_empty() { x + w / 2 } else { x + 14 }
+    if code == I_HEART { Desktop.heart(cx, y + 15, 16, if active { 1 } else { 0 }, if active { HEART } else { color }) }
+    else { Desktop.glyph(cx, y + 15, 14, code, color) }
+    if !caption.is_empty() { text(x + 27, y, w - 32, 29, 12, 1, color, caption) }
+}
+
+priv fn like_action(mut c: Canvas, app: App, n: u64, x: i32, y: i32) needs { Desktop } {
+    let busy = saving_like(app, n)
+    tiny_action(mut c, x, y, 34, if busy { I_REFRESH_CW } else { I_HEART }, "", has_like(app, n), if busy { .None } else { .Like(n) })
+}
+
+priv fn track_metrics(mut c: Canvas, x: i32, y: i32, w: i32, stat: Stats, comments: Action) needs { Desktop } {
+    let values = [stat.comments, stat.reposts, stat.likes, stat.plays]
+    let codes = [I_COMMENT, I_REPOST, I_HEART, I_PLAY]
+    let right = x + w
+    for i in 0..values.len() {
+        let val = compact(values[i])
+        let width = width_of(val, 12, 0) + 17
+        if right - width < x { break }
+        let hot = i == 0 && comments != .None && hit(mut c, right - width - 4, y - 2, width + 8, 29, comments)
+        Desktop.glyph(right - width + 6, y + 12, 12, codes[i], if hot { WHITE } else { MUTED })
+        text(right - width + 17, y, width - 14, 24, 12, 0, if hot { WHITE } else { SOFT }, val)
+        right -= width + 15
+    }
+}
+
+priv fn small_wave(mut c: Canvas, app: App, n: u64, x: i32, baseline: i32, w: i32) needs { Desktop } {
+    let t = app.songs[n]
+    let duration = std.num.max(1, if current(app) == n && app.length > 0 { app.length } else { t.duration })
+    let pos = if current(app) == n { std.num.min(duration, app.prefs.position) } else { 0 }
+    let split = (pos * w.to_u64() / duration).to_i32()
+    let over = playable(app, n) && hit(mut c, x, baseline - 35, w, 55, .Scrub(n))
+    let pointer = if over { std.num.clamp(c.mx - x, 0, w) } else { -1 }
+    let peaks = if app.offline || t.id >= LOCAL_BASE { t.peaks } else { t.waveform }
+    if !peaks.is_empty() {
+        if current(app) == n { c.active_wave = Hit { x, y: baseline, w, h: 32, action: .Scrub(n) } }
+        Desktop.wave(x, baseline, w, 32, split, pointer, peaks)
+    } else {
+        if !t.wave_failed && can_stream(t) { c.waves.push(n) }
+        Desktop.box(x, baseline - 2, w, 4, 2, TRACK_BASE)
+        Desktop.box(x, baseline - 2, split, 4, 2, PROGRESS)
+    }
+    if over {
+        let stamp = time_label(duration * pointer.to_u64() / w.to_u64())
+        Desktop.box(x + pointer, baseline - 35, 1, 51, 0, WHITE)
+        let at = x + std.num.clamp(pointer - 21, 0, w - 42)
+        Desktop.box(at, baseline - 35, 42, 19, 4, PANEL)
+        center(at, baseline - 35, 42, 19, 11, 1, WHITE, stamp)
+    }
+}
+
+priv fn feed_item(mut c: Canvas, app: App, n: u64, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let t = app.songs[n]
+    let size = std.num.clamp(w / 5, 152, 181)
+    let by = app.page == .Feed && !t.repost_by.is_empty()
+    let h = size + 29 + if by { 29 } else { 0 }
+    if y >= c.bottom || y + h <= c.clip_top { return h }
+    let top = y + 11
+    if by {
+        Desktop.glyph(x + 8, top + 8, 14, I_REPOST, MUTED)
+        text(x + 25, top - 3, w - 30, 22, 13, 0, MUTED, "${t.repost_by} reposted")
+        top += 29
+    }
+    let left = x + size + 18
+    let width = w - size - 18
+    let open = hit(mut c, x, top, size, size, .Go(.Detail(n)))
+    cover(t, x, top, size, 9)
+    if open {
+        Desktop.shade(x, top, size, size, 9, 0x7a000000, 0x7a000000)
+        Desktop.glyph(x + size / 2, top + size / 2, 26, I_ARROW_UP_RIGHT, 0xffffff)
+    }
+    let playing = current(app) == n && app.playing
+    let hot = hit(mut c, left, top + 1, 44, 44, .Select(n))
+    Desktop.box(left, top + 1, 44, 44, 22, if hot { BUTTON_HOT } else { BUTTON })
+    play_shape(left + 22, top + 23, 17, playing, ON_BUTTON)
+    let tx = left + 56
+    let artist = hit(mut c, tx, top, width - 151, 21, .Artist(n))
+    text(tx, top - 2, width - 151, 22, 13, 1, if artist { RED } else { SOFT }, t.artist)
+    let active = hit(mut c, tx, top + 20, width - 59, 27, .Go(.Detail(n)))
+    text(tx, top + 18, width - 61, 29, 18, 1, if active || playing { RED } else { WHITE }, t.title)
+    if !t.created.is_empty() { right(x + w - 100, top, 100, 21, 12, MUTED, time_ago(t.created)) }
+    let baseline = top + 51 + (size - 83) * 3 / 5
+    small_wave(mut c, app, n, left, baseline, width - 48)
+    right(x + w - 49, baseline - 21, 49, 26, 12, SOFT, time_label(t.duration))
+    let cy = top + size - 30
+    let stats = song_stats(app, n)
+    let posted = app.home.reposts.contains(t.id)
+    let next = left + 40
+    if can_like(app, n) { like_action(mut c, app, n, left, cy) }
+    else {
+        tiny_action(mut c, left, cy, 67, I_CHART, "Stats", false, .Go(.Insights))
+        next = left + 73
+    }
+    if can_stream(t) {
+        if app.web_user == 0 || t.uploader != app.web_user {
+            tiny_action(mut c, next, cy, 34, I_REPOST, "", posted, .Repost(n))
+            next += 40
+        }
+        tiny_action(mut c, next, cy, 34, I_LINK, "", false, .CopyLink(n))
+        next += 40
+    }
+    if app.page != .Queue {
+        let queued = !app.standby && app.prefs.queue.contains(t.id)
+        tiny_action(mut c, next, cy, 34, if queued { I_CHECK } else { I_LIST_PLUS }, "", queued, if queued { .Go(.Queue) } else { .QueueAdd(n) })
+        next += 40
+    }
+    tiny_action(mut c, next, cy, 34, I_ELLIPSIS, "", false, .TrackMenu(n))
+    if stats is .Some(s) {
+        let start = next + 52
+        track_metrics(mut c, start, cy + 3, x + w - start, s, .Go(.Detail(n)))
+    }
+    Desktop.box(x, y + h - 2, w, 1, 0, EDGE)
+    h
+}
+
+priv fn feed_list(mut c: Canvas, app: App, tracks: Vec<u64>, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let top = y
+    for n in tracks { top += feed_item(mut c, app, n, x, top, w) }
+    top - y
+}

@@ -1,0 +1,156 @@
+namespace blooddrop
+
+// Only canonical public thumbnail paths may cross the cache boundary.
+priv fn artwork_url(link: str) -> str {
+    if link.len() > 222 || !(link.starts_with("https://i1.sndcdn.com/") || link.starts_with("https://al.sndcdn.com/")) { return "" }
+    let file = link[22..link.len()]
+    if !(file.starts_with("artworks-") || file.starts_with("avatars-") || file.starts_with("labs-") ||
+         file.starts_with("visuals-") || file.starts_with("playlist-artworks-")) { return "" }
+    if !(file.ends_with(".jpg") || file.ends_with(".png")) { return "" }
+    for c in file[0..file.len() - 4].chars() {
+        if !(c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 45 || c == 95) { return "" }
+    }
+    if file.starts_with("visuals-") {
+        return link.replace("-original.", "-t1240x260.").replace("-large.", "-t1240x260.")
+    }
+    link.replace("-large.", "-t200x200.").replace("-original.", "-t500x500.")
+}
+
+priv fn artwork(obj: std.json.Cursor) -> str {
+    for key in ["artwork_url", "calculated_artwork_url", "avatar_url"] {
+        let url = artwork_url(obj.str_or(key, "") ?? "")
+        if !url.is_empty() { return move url }
+    }
+    if (try obj.field("user")) is .Ok(user) { return artwork_url(user.str_or("avatar_url", "") ?? "") }
+    ""
+}
+
+// The home cache only receives canonical paths. Mix rendering parameters
+// live in the current account session until the next refresh.
+priv fn mix_jackets(root: std.json.Cursor) -> Map<str, str> {
+    let result: Map<str, str> = Map.new()
+    let .Ok(list) = try root.field("jackets") else { return move result }
+    for _ in 0..160i32 {
+        let .Some(entry) = list.next_elem() ?? .None else { break }
+        let .Ok(url) = try entry.as_str() else { continue }
+        if url.len() > 2184 || !url.starts_with("https://al.sndcdn.com/labs-") { continue }
+        let .Ok(pos) = try url.find("?q=") else { continue }
+        if !url[0..pos].ends_with(".jpg") || url.contains("&") || url.contains("#") || pos + 3 == url.len() { continue }
+        let key = artwork_url(url[0..pos].clone())
+        if !key.is_empty() { result.insert(move key, url.clone()) }
+    }
+    move result
+}
+
+priv fn card_image(app: App, card: Card) -> str {
+    if card.artwork.starts_with("https://al.sndcdn.com/labs-") {
+        if app.sync.jackets.get_cloned(card.artwork) is .Some(remote) { return move remote }
+        if card.jacket > 0 { return ".local/art/mix-${card.jacket}.jpg" }
+    }
+    card.artwork.clone()
+}
+
+priv fn card_link(link: str) -> bool {
+    if !link.starts_with("https://soundcloud.com/") || link.len() > 1024 { return false }
+    let parts = link.split("/")
+    if parts.len() != 4 && !(parts.len() == 6 && parts[4] == "sets") { return false }
+    for i in 3..parts.len() {
+        if parts[i].is_empty() { return false }
+        for c in parts[i].chars() {
+            if !(c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 45 || c == 95 || (c == 58 && i == 5)) { return false }
+        }
+    }
+    true
+}
+
+priv fn web_group(title: str) -> str {
+    if title.starts_with("Mixed for") { return "mixes" }
+    match title {
+        "Play it back" => "playback", "More of what you like" => "related",
+        "Made for you" => "daily", "Curated by SoundCloud" => "curated",
+        "New crew, suggested for you" => "suggested", "Recently Played" => "recent",
+        "Discover with Stations" => "stations", "Liked By" => "picks",
+        "Trending by genre" => "trending", "Artists to watch out for" => "spotlight",
+        "Our Editor's Latest Discoveries" => "editor", "Albums for you" => "album_picks", _ => ""
+    }
+}
+
+priv fn web_card(item: std.json.Cursor, group: str) -> Option<Card> fails { std.json.Bad } {
+    let obj = item.field("user") ?? item
+    let kind = item.str_or("kind", "") ?? ""
+    let playlist = kind == "playlist" || kind == "system-playlist"
+    let src = if playlist { item } else { obj }
+    if !playlist && src.str_or("kind", "")? != "user" { return .None }
+    if src.str_or("sharing", "public")? != "public" || !(src.bool_or("public", true) ?? true) { return .None }
+    let link = src.str_or("permalink_url", "")?
+    if !card_link(link) { return .None }
+    let title = ""
+    for field in ["short_title", "title", "username"] {
+        title = (src.str_or(field, "") ?? "").replace("⠀", "").trim()
+        if !title.is_empty() { break }
+    }
+    if title.is_empty() && !playlist { title = src.str_or("permalink", "") ?? "" }
+    if title.is_empty() { return .None }
+    let ids: Vec<u64> = []
+    let art = artwork(src)
+    if (try src.field("tracks")) is .Ok(all) {
+        let songs = all.field("collection") ?? all
+        while ids.len() < 500 {
+            let .Some(track) = songs.next_elem() ?? .None else { break }
+            if art.is_empty() || art.contains("/avatars-") { art = artwork(track) }
+            let id = resource_id(track, "tracks")
+            if id > 0 && id < LOCAL_BASE && !ids.contains(id) { ids.push(id) }
+        }
+    }
+    let urn = if kind == "system-playlist" { src.str_or("urn", "") ?? "" } else { "" }
+    let caption = (src.str_or("short_description", "") ?? "").replace("⠀", "").replace("​", "").trim()
+    if caption.is_empty() && playlist { caption = (obj.str_or("username", "") ?? "").replace("⠀", "").trim() }
+    .Some(Card { group: group.clone(), title: move title, caption: move caption,
+        source: resource_id(src, if playlist { "playlists" } else { "users" }),
+        system: if system_link(urn) { move urn } else { "" },
+        creator: obj.str_or("permalink", "") ?? "", total: src.u64_or("track_count", 0) ?? 0,
+        album: src.bool_or("is_album", false) ?? false, verified: src.bool_or("verified", false) ?? false,
+        url: move link, image: 0, artwork: move art, ids: move ids,
+        followers: src.u64_or("followers_count", 0) ?? 0, uploads: src.u64_or("track_count", 0) ?? 0 })
+}
+
+priv fn web_cards(data: [u8], kind: i32) -> Vec<Card> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(data)
+    let rows = root.field("collection") ?? root
+    let cards: Vec<Card> = []
+    while cards.len() < 160 {
+        let .Some(row) = rows.next_elem()? else { break }
+        if kind != 6 {
+            let group = if kind == 9 { "following" } else { "suggested" }
+            if (web_card(row, group) ?? .None) is .Some(c) { cards.push(move c) }
+            continue
+        }
+        let group = web_group(row.str_or("title", "") ?? "")
+        if group.is_empty() { continue }
+        let .Ok(items) = try row.field("items") else { continue }
+        let list = items.field("collection") ?? items
+        while cards.len() < 160 {
+            let .Some(item) = list.next_elem() ?? .None else { break }
+            if (web_card(item, group) ?? .None) is .Some(c) { cards.push(move c) }
+        }
+    }
+    move cards
+}
+
+// Preserve indices used by history, hovered controls and open collection pages.
+priv fn merge_cards(mut home: Discovery, move batch: Vec<Card>) {
+    for card in move batch {
+        let slot = home.cards.len()
+        for i in 0..home.cards.len() {
+            if home.cards[i].url == card.url && home.cards[i].group == card.group { slot = i; break }
+        }
+        if slot == home.cards.len() { home.cards.push(move card) }
+        else {
+            if card.system.is_empty() { card.system = home.cards[slot].system.clone() }
+            if card.image == 0 { card.image = home.cards[slot].image }
+            if card.artwork.is_empty() { card.artwork = home.cards[slot].artwork.clone() }
+            if card.artwork == home.cards[slot].artwork { card.jacket = home.cards[slot].jacket }
+            home.cards[slot] = move card
+        }
+    }
+}

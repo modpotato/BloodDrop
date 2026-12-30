@@ -1,0 +1,373 @@
+namespace blooddrop
+
+test "a complete set of visible likes suppresses speculative pagination" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        app.web_key = app.profile
+        app.sync.op = 22
+        app.sync.identity_ok = true
+        let first = std.bytes.of_str(r#"{"collection":[{"track":{"id":87,"kind":"track","title":"A","user":{"username":"U"},"permalink_url":"https://soundcloud.com/a/one"}}],"cursor":"offset=50"}"#)
+        assert accept_session(mut app, 22, first)
+        assert page_next(app, 2) == .Read(22, true)
+        assert accept_session(mut app, 31, std.bytes.of_str(r#"{"collection":[87,88]}"#))
+        assert page_next(app, 2) == .Read(22, true)
+        assert accept_session(mut app, 31, std.bytes.of_str(r#"{"collection":[87]}"#))
+        assert page_next(app, 2) == .None && rows(app, .Likes).len() == 1
+    }
+}
+
+test "personalized artwork parameters stay in memory and cached covers work on restart" {
+    provide { std.sys.MemFs, Desktop, AudioHost } {
+        let app = fake_account()?
+        app.web_key = app.profile
+        app.sync.op = 36
+        app.sync.identity_ok = true
+        let data = std.bytes.of_str(r#"{"collection":[{"title":"Mixed for you","items":{"collection":[
+            {"kind":"system-playlist","title":"Your Mix 1","permalink_url":"https://soundcloud.com/discover/sets/mix-1",
+             "artwork_url":"https://al.sndcdn.com/labs-abcdef-0-t500x500.jpg"}
+        ]}}],"jackets":["https://al.sndcdn.com/labs-abcdef-0-t500x500.jpg?q=album%3D",
+            "https://al.sndcdn.com/labs-abcdef-0-t500x500.jpg?q=ignored&access_token=ignored"]}"#)
+        receive_account(mut app, 36, data)
+        assert app.home.cards.len() == 1 && app.home.cards[0].jacket > 0
+        assert card_image(app, app.home.cards[0]).ends_with("?q=album%3D")
+        assert Desktop.mix_id(std.sys.utf8_to_utf16_nul("https://al.sndcdn.com/labs-abcdef-0-t500x500.jpg?q=unsafe&token=other")) == 0
+        save(app)?
+        let raw = std.sys.Fs.read_text(".local/accounts/71/library/home.json")?
+        assert !raw.contains("?q=") && !raw.contains("access_token")
+        let restored = restore_profile(71)
+        assert card_image(restored, restored.home.cards[0]).starts_with(".local/art/mix-")
+    }
+}
+
+test "session data must match the signed-in profile and full ID sets cover search results" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        app.web_mode = 15
+        app.web_key = 71
+        app.sync.op = 20
+        let ids = std.bytes.of_str(r#"{"collection":[7,87,123,87]}"#)
+        assert !accept_session(mut app, 31, ids)
+        assert !accept_session(mut app, 20, std.bytes.of_str(r#"{"id":12,"permalink":"elsewhere"}"#))
+        assert !accept_session(mut app, 31, ids)
+        assert accept_session(mut app, 20, std.bytes.of_str(r#"{"id":13,"permalink":"artist","username":"A"}"#))
+        assert accept_session(mut app, 31, ids)
+        assert app.home.liked_ids.len() == 3 && app.home.ids_complete
+        let n = catalog_song(mut app, Track { id: 123, artist: "New", title: "From search", url: "https://soundcloud.com/new/from-search" })
+        assert has_like(app, n)
+        app.social.op = UNLIKE
+        change_complete(mut app, 204, 0)
+        assert !has_like(app, index_of(app, 87) ?? 0)
+        assert accept_session(mut app, 31, ids)
+        assert !has_like(app, index_of(app, 87) ?? 0)
+        assert accept_session(mut app, 31, std.bytes.of_str(r#"{"collection":[]}"#))
+        assert !has_like(app, n)
+        app.web_key = 72
+        assert !accept_session(mut app, 31, ids)
+    }
+}
+
+test "pagination preserves like order while ignoring repeated results and untrusted destinations" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        app.web_key = 71
+        app.sync.op = 22
+        app.sync.identity_ok = true
+        let a = std.bytes.of_str(r#"{"collection":[{"track":{"id":87,"kind":"track","title":"A","user":{"username":"U"},"permalink_url":"https://soundcloud.com/a/one"}}],"cursor":"offset=1"}"#)
+        let b = std.bytes.of_str(r#"{"collection":[{"track":{"id":88,"kind":"track","title":"B","user":{"username":"U"},"permalink_url":"https://soundcloud.com/b/two"}},{"track":{"id":87,"kind":"track","title":"A","user":{"username":"U"},"permalink_url":"https://soundcloud.com/a/one"}}]}"#)
+        assert accept_session(mut app, 22, a)
+        assert app.sync.cursors[22] == "&offset=1"
+        app.sync.more = true
+        assert accept_session(mut app, 22, b)
+        assert app.sync.cursors[22].is_empty()
+        let list = rows(app, .Likes)
+        assert list.len() == 2 && app.songs[list[0]].id == 87 && app.songs[list[1]].id == 88
+        assert continuation("https://api-v2.soundcloud.com/other?client_id=unknown&offset=abc%3D") == "&offset=abc%3D"
+        assert continuation("https://external.example/other?offset=7").is_empty()
+        assert continuation("https://api-v2.soundcloud.com/path?offset=https://example").is_empty()
+        assert !accept_session(mut app, 27, a)
+    }
+}
+
+test "session conversations are scoped, drafts follow the recipient and contents stay out of the music cache" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        app.web_key = 71
+        app.sync.op = 28
+        app.sync.identity_ok = true
+        let data = std.bytes.of_str(r#"{"collection":[{"users":[{"permalink":"artist","username":"A","id":13},{"permalink":"peer","username":"Peer","id":64}],"last_message":{"sender":{"id":64},"content":"private content"}}]}"#)
+        assert accept_session(mut app, 28, data)
+        assert app.sync.messages.len() == 1 && app.sync.messages[0].last == "private content"
+        let p = app.sync.messages[0].person
+        go(mut app, .Conversation(p))
+        app.sync.op = 29
+        app.sync.target = 64
+        let notes = std.bytes.of_str(r#"{"collection":[{"sender":{"id":64},"content":"private content"},{"sender":{"id":982},"content":"other thread"}]}"#)
+        assert accept_session(mut app, 29, notes)
+        assert app.sync.messages[0].notes.len() == 1
+        type_comment(mut app.sync.draft, 122)
+        go(mut app, .Messages)
+        assert !accept_session(mut app, 29, notes)
+        go(mut app, .Conversation(p))
+        assert app.sync.draft.text == "z"
+        app.sync.sent = app.sync.draft.clone()
+        sent_note(mut app, 64)
+        assert app.sync.draft.text.is_empty() && app.sync.messages[0].notes.len() == 2
+        cache_web_library(app)?
+        assert !std.sys.Fs.read_text(".local/accounts/71/library/home.json")?.contains("private content")
+        assert !std.sys.Fs.read_text(".local/accounts/71/library/index.json")?.contains("private content")
+        assert restore_profile(71).sync.messages.is_empty()
+    }
+}
+
+test "real artist tabs retain history and playlist hydration preserves order across incomplete metadata" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        let p = reserve_artist(mut app, "artist")
+        go(mut app, .Creator(p, 2))
+        app.scroll = 191
+        go(mut app, .Creator(p, 6))
+        back_page(mut app)
+        assert app.page == .Creator(p, 2) && app.scroll == 191
+        let json = std.bytes.of_str(r#"{"collection":[{"kind":"playlist","id":19,"title":"Set","user":{"permalink":"artist"},"permalink_url":"https://soundcloud.com/artist/sets/waves","tracks":[{"id":92},{"id":87}]}]}"#)
+        let list = Listing {}
+        assert add_listing(mut app, mut list, json) && list.sets.len() == 1
+        let k = list.sets[0]
+        app.browse.set = k
+        app.browse.route[SET_META] = Route { key: k }
+        finish_set(mut app, SET_META, [])
+        assert app.browse.set_pending.len() == 1 && app.browse.set_pending[0] == 92
+        app.browse.route[SET_TRACKS] = Route { key: k }
+        app.browse.set_wait = 1
+        finish_set(mut app, SET_TRACKS, std.bytes.of_str(r#"[{"id":92,"kind":"track","title":"A","user":{"username":"U"},"permalink_url":"https://soundcloud.com/artist/music"}]"#))
+        let songs = rows(app, .Discover(k))
+        assert songs.len() == 2 && app.songs[songs[0]].id == 92 && app.songs[songs[1]].id == 87
+        assert app.browse.set_pending.is_empty()
+    }
+}
+
+test "only the owner sees private playlist names and they stay out of the music cache" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        app.web_key = 71
+        app.sync.identity_ok = true
+        app.sync.op = 25
+        let lists = std.bytes.of_str(r#"{"collection":[{"kind":"playlist","title":"Private draft","id":14,"user":{"id":13},"sharing":"private","track_count":2,"tracks":[{"id":87}]},{"kind":"playlist","title":"Other account","id":18,"user":{"id":20},"sharing":"private"}]}"#)
+        assert accept_session(mut app, 25, lists)
+        assert app.sync.owned.len() == 1 && app.sync.owned[0].hidden
+        assert app.sync.owned[0].tracks.contains(87)
+        go(mut app, .OwnSet(14))
+        app.sync.op = 37
+        app.sync.target = 14
+        let tracks = std.bytes.of_str(r#"{"collection":[{"id":87,"title":"A","kind":"track","user":{"username":"A"},"permalink_url":"https://soundcloud.com/user/track","sharing":"public"},{"id":88,"title":"Private track","kind":"track","user":{"username":"A"},"permalink_url":"https://soundcloud.com/user/private","sharing":"private"}]}"#)
+        assert accept_session(mut app, 37, tracks)
+        assert rows(app, app.page).len() == 1 && index_of(app, 88).is_none()
+        go(mut app, .OwnSet(18))
+        assert !accept_session(mut app, 37, tracks)
+        assert rows(app, app.page).is_empty()
+        cache_web_library(app)?
+        assert !std.sys.Fs.read_text(".local/accounts/71/library/home.json")?.contains("Private draft")
+        assert !std.sys.Fs.read_text(".local/accounts/71/library/index.json")?.contains("Private track")
+    }
+}
+
+test "artist comments preserve multiple timed messages on a song and exclude private or unrelated tracks" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        app.query = "https://soundcloud.com/artist/comments?ref=shared"
+        open_search(mut app)
+        let .Creator(p, 9) = app.page else { assert false; return }
+        let list = Listing {}
+        let data = std.bytes.of_str(r#"{"collection":[
+            {"user_id":13,"track_id":87,"id":51,"body":"first","timestamp":0,"track":{"kind":"track","id":87,"title":"Test","duration":100000,"user":{"username":"User"},"permalink_url":"https://soundcloud.com/user/track"}},
+            {"user_id":13,"track_id":87,"id":52,"body":"second","timestamp":110000,"track":{"kind":"track","id":87,"title":"Test","duration":100000,"user":{"username":"User"},"permalink_url":"https://soundcloud.com/user/track"}},
+            {"user_id":16,"track_id":87,"id":55,"body":"someone else","track":{"id":87,"title":"Test","user":{"username":"User"},"permalink_url":"https://soundcloud.com/user/track"}},
+            {"user_id":13,"track_id":13,"id":56,"body":"hidden","track":{"id":13,"title":"Private","sharing":"private","user":{"username":"User"},"permalink_url":"https://soundcloud.com/user/private"}}
+        ],"next_href":"https://api-v2.soundcloud.com/users/13/comments?offset=24"}"#)
+        assert add_profile_comments(mut app, mut list, data, 13)
+        assert list.comments.len() == 2 && list.songs.len() == 1 && list.next == "&offset=24"
+        assert list.comments[0].at == .Some(0) && list.comments[1].at.is_none()
+        assert add_profile_comments(mut app, mut list, data, 13)
+        assert list.comments.len() == 2 && list.next.is_empty()
+        if song_stats(app, list.songs[0]) is .Some(stat) { assert stat.plays == 16 } else { assert false }
+        app.browse.people[p].tabs[9] = move list
+        app.social.op = COMMENT
+        app.social.sent = Draft { track: 87, text: "third", time: 3300 }
+        change_complete(mut app, 201, 65)
+        assert app.browse.people[p].tabs[9].comments[0].body == "third"
+        assert app.browse.people[p].tabs[9].comments[0].at == .Some(3300)
+        assert rows(app, app.page).len() == 1
+    }
+}
+
+test "public insights separate artist identity from display name and track count from plays" {
+    let stat = Stats { id: 1, plays: 31, likes: 7, reposts: 4, comments: 1 }
+    let app = App { web_user: 15, home: Discovery { handle: "one" }, songs: [
+        Track { id: 1, artist: "Same", title: "One", url: "https://soundcloud.com/one/a", stats: .Some(stat), uploader: 15, recent: true },
+        Track { id: 2, artist: "Same", title: "Two", url: "https://soundcloud.com/two/b", stats: .Some(stat), uploader: 16, recent: true },
+        Track { id: 3, artist: "Wrong", title: "Three", url: "https://soundcloud.com/one/c", stats: .Some(stat), uploader: 16 }
+    ] }
+    let counts = artist_counts(app)
+    assert counts.len() == 2
+    let summary = upload_stats(app)
+    assert summary.plays == 31 && summary.tracks.len() == 1 && summary.likes == 7
+    assert initials("🎵 Making Music") == "🎵M"
+    assert initials("@my  profile") == "MP"
+}
+
+test "only missing public metadata visible in this view triggers an art lookup" {
+    let app = App { songs: [
+        Track { id: 1, artist: "First", title: "One", url: "https://soundcloud.com/one/a" },
+        Track { id: 2, artist: "Second", title: "Two", url: "https://soundcloud.com/two/b", cover: "picture.jpg" },
+        Track { id: 3, artist: "Third", title: "Three", url: "https://soundcloud.com/three/c", metadata_requested: true },
+        Track { id: 4, artist: "Fourth", title: "Four", url: "https://soundcloud.com/four/d" }
+    ] }
+    let c = Canvas { bottom: 700, clip_end: 900 }
+    let _ = hit(mut c, 5, 12, 29, 29, .Select(0))
+    let _ = hit(mut c, 5, 12, 29, 29, .Artist(0))
+    let _ = hit(mut c, 5, 52, 29, 29, .Select(1))
+    let _ = hit(mut c, 5, 92, 29, 29, .Select(2))
+    let _ = hit(mut c, 5, 745, 29, 29, .Go(.Detail(3)))
+    let visible = visible_metadata(app, c)
+    assert visible.len() == 1 && visible[0] == 0
+    app.browse.lookup_tracks = [1]
+    browse_result(mut app, TRACK_METADATA, std.bytes.of_str(r#"[{"id":1,"title":"Changed","user":{"username":"User"},"artwork_url":"https://i1.sndcdn.com/artworks-abc-large.jpg","permalink_url":"https://soundcloud.com/one/a"}]"#))
+    assert app.songs[0].cover.ends_with("-t200x200.jpg") && app.songs[0].title == "One"
+}
+
+test "refresh replaces stale hearts and artist updates stay scoped to the signed-in account" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        let n = index_of(app, 87) ?? 0
+        app.web_key = 71
+        app.sync.op = 20
+        app.sync.identity_ok = true
+        let fresh = std.bytes.of_str(r#"{"collection":[{"user":{"id":52,"permalink":"peer","username":"Friend"},"has_read":false},{"user":{"id":52,"permalink":"peer"}},{"user":{"id":13,"permalink":"artist"}}]}"#)
+        assert accept_session(mut app, 38, fresh)
+        assert app.sync.updates.len() == 1 && app.sync.updates[0].unread
+        assert app.browse.people[app.sync.updates[0].person].handle == "peer"
+        assert accept_session(mut app, 31, std.bytes.of_str(r#"{"collection":[87]}"#))
+        assert has_like(app, n)
+        app.sync.op = 22
+        app.sync.received = false
+        app.sync.received_ids = false
+        assert accept_session(mut app, 22, std.bytes.of_str(r#"{"collection":[]}"#))
+        assert accept_session(mut app, 31, std.bytes.of_str(r#"{"collection":[57]}"#))
+        assert !has_like(app, n) && app.home.likes_total == 1
+        app.sync.op = 21
+        assert !accept_session(mut app, 31, std.bytes.of_str(r#"{"collection":[87]}"#))
+        assert !has_like(app, n)
+        app.web_key = 91
+        assert !accept_session(mut app, 38, std.bytes.of_str(r#"{"collection":[]}"#))
+        assert app.sync.updates.len() == 1
+    }
+}
+
+test "a reordered queue keeps the playing track, seek position and previous tracks intact" {
+    let app = App { prefs: Session { queue: [15, 16, 17, 18, 19, 20], cursor: 1, position: 24100 }, playing: true }
+    move_queue(mut app, 2, 4)
+    assert app.prefs.queue[2] == 18 && app.prefs.queue[3] == 19 && app.prefs.queue[4] == 17
+    move_queue(mut app, 5, 2)
+    assert app.prefs.queue[2] == 20 && app.prefs.queue[3] == 18 && app.prefs.queue[5] == 17
+    move_queue(mut app, 0, 3)
+    move_queue(mut app, 3, 1)
+    move_queue(mut app, 1, 0)
+    move_queue(mut app, 4, 6)
+    assert app.prefs.queue.len() == 6 && app.prefs.queue[0] == 15 && app.prefs.queue[1] == 16
+    assert app.playing && app.prefs.cursor == 1 && app.prefs.position == 24100
+}
+
+test "liked IDs recover missing tracks in order and ignore late, unrelated or private results" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        app.web_key = 71
+        app.sync.identity_ok = true
+        app.sync.op = 20
+        assert accept_session(mut app, 31, std.bytes.of_str(r#"{"collection":[144,145,146,147]}"#))
+        assert app.sync.lookup.requested && page_next(app, 2) == .MoreLikes
+        assert accept_session(mut app, 22, std.bytes.of_str(r#"{"collection":[],"cursor":"offset=50"}"#))
+        assert !app.sync.lookup.requested && page_next(app, 2) == .Read(22, true)
+        assert accept_session(mut app, 22, std.bytes.of_str(r#"{"collection":[]}"#))
+        app.sync.lookup.batch = app.sync.lookup.missing.clone()
+        accept_likes(mut app, std.bytes.of_str("invalid"))
+        assert app.sync.lookup.failed && app.sync.lookup.start == 0
+        app.sync.lookup.batch = app.sync.lookup.missing.clone()
+        app.social.unliked = [147]
+        app.home.liked_ids = [144,145,146]
+        accept_likes(mut app, std.bytes.of_str(r#"[{"id":145,"title":"two","user":{},"permalink_url":"https://soundcloud.com/a/two"},{"id":99,"title":"unknown","user":{},"permalink_url":"https://soundcloud.com/a/other"},{"id":144,"title":"one","user":{},"permalink_url":"https://soundcloud.com/a/one"},{"id":146,"title":"hidden","sharing":"private","user":{},"permalink_url":"https://soundcloud.com/a/hidden"},{"id":147,"title":"removed","user":{},"permalink_url":"https://soundcloud.com/a/removed"}]"#))
+        let list = rows(app, .Likes)
+        assert list.len() == 2 && app.songs[list[0]].id == 144 && app.songs[list[1]].id == 145
+        assert index_of(app, 99).is_none() && index_of(app, 146).is_none() && index_of(app, 147).is_none()
+        assert !app.sync.lookup.failed && page_next(app, 2) == .None
+        cache_web_library(app)?
+        assert rows(restore_profile(71), .Likes).len() == 2
+    }
+}
+
+test "sharing prepares a message for one recipient without sending or replacing existing text" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        let n = index_of(app, 87) ?? 0
+        let listener = std.bytes.of_str(r#"{"id":312,"permalink":"someone","username":"Other Listener"}"#)
+        let p = add_person(mut app, std.json.Cursor.new(listener), true) ?? 0
+        app.home.following_ids = [312]
+        app.sync.draft = Draft { track: 312, text: "Listen here", caret: 11 }
+        app.standby = false
+        app.prefs.queue = [87]
+        app.prefs.position = 61333
+        go(mut app, .Share(n))
+        assert share_candidates(app).len() == 1 && share_candidates(app)[0] == p
+        assert shared_link(app) == "https://soundcloud.com/user/track"
+        app.browse.share.timed = true
+        app.prefs.position = 76543
+        assert shared_link(app) == "https://soundcloud.com/user/track#t=1:01"
+        app.browse.filter.text = "@some"
+        assert share_candidates(app).len() == 1
+        app.browse.filter.text = "another"
+        assert share_candidates(app).is_empty()
+        find_recipient(mut app)
+        assert recipient_query(app).is_some()
+        app.browse.filter.text = "different"
+        assert recipient_query(app).is_none()
+        share_with(mut app, p)
+        assert app.page == .Conversation(p) && app.sync.draft.track == 312
+        assert app.sync.draft.text == "Listen here https://soundcloud.com/user/track#t=1:01"
+        assert app.sync.input && app.social.op == 0 && app.sync.messages.is_empty()
+        back_page(mut app)
+        share_with(mut app, p)
+        assert app.sync.draft.text == "Listen here https://soundcloud.com/user/track#t=1:01"
+        assert note_link(app.sync.draft.text) == "https://soundcloud.com/user/track"
+        assert note_link("https://soundcloud.com/user/track/s-private").is_empty()
+        assert note_link("https://soundcloud.com.example/user/track").is_empty()
+    }
+}
+
+test "verified developer collections load on entry and only accept a paging token" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        app.page = .Likes
+        assert api_needed(app) == 0
+        app.api = true
+        assert api_needed(app) == 2
+        let first = r#"{"collection":[{"id":87,"title":"First","user":{"username":"U"},"permalink_url":"https://soundcloud.com/u/first"}]}"#
+        let next = r#"{"collection":[{"track":{"id":88,"title":"Second","user":{"username":"V"},"permalink_url":"https://soundcloud.com/v/second"}}]}"#
+        api_page(mut app, 2, decode_results(std.bytes.of_str(first), 2)?, "https://api.soundcloud.com/me/likes/tracks?client_id=discarded&offset=50", false)
+        assert api_needed(app) == 0 && page_next(app, 2) == .Read(22, true)
+        assert app.sync.cursors[22] == "&offset=50" && !app.home.ids_complete
+        api_page(mut app, 2, decode_results(std.bytes.of_str(next), 2)?, "", true)
+        assert app.home.ids_complete && app.home.likes_total == 2
+        assert page_next(app, 2) == .None && rows(app, .Likes).len() == 2
+        api_page(mut app, 2, decode_results(std.bytes.of_str(next), 2)?, "", false)
+        assert !has_like(app, index_of(app, 87) ?? 0) && app.home.likes_total == 1
+        app.page = .Feed
+        assert api_needed(app) == 1
+        api_page(mut app, 1, decode_results(std.bytes.of_str(first), 1)?, "https://other.example/me/feed?cursor=abc", false)
+        assert app.sync.cursors[21].is_empty() && app.sync.failed[21] && api_needed(app) == 0
+        assert app.songs[index_of(app, 87) ?? 0].feed
+        app.page = .History
+        assert api_needed(app) == 3
+        app.sync.failed[23] = true
+        assert api_needed(app) == 0
+        app.page = .Playlists
+        assert api_needed(app) == 0
+    }
+}

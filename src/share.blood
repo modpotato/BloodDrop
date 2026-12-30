@@ -1,0 +1,170 @@
+namespace blooddrop
+
+@derive(Copy)
+priv struct TrackShare {
+    at: u64 = 0
+    timed: bool = false
+    query: Option<u64> = .None
+}
+
+priv fn shared_link(app: App) -> str {
+    let .Share(n) = app.page else { return "" }
+    let url = app.songs[n].url
+    if !public_link(url) { return "" }
+    let share = app.browse.share
+    if share.timed && share.at > 0 { "$url#t=${time_label(share.at)}" } else { url.clone() }
+}
+
+// Messages can contain arbitrary text. Only a deliberate click resolves a
+// canonical public SoundCloud address, without query strings or secret paths.
+priv fn note_link(text: str) -> str {
+    if !text.contains("https://soundcloud.com/") { return "" }
+    for word in text.replace("\n", " ").split(" ") {
+        if !word.starts_with("https://soundcloud.com/") { continue }
+        let url = search_link(word)
+        if public_link(url) || card_link(url) { return move url }
+    }
+    ""
+}
+
+priv fn open_note(mut app: App, thread: u64, index: u64) {
+    let .Conversation(p) = app.page else { return }
+    if thread >= app.sync.messages.len() || app.sync.messages[thread].person != p || index >= app.sync.messages[thread].notes.len() { return }
+    let url = note_link(app.sync.messages[thread].notes[index].text)
+    if url.is_empty() { return }
+    app.query = move url
+    open_search(mut app)
+}
+
+priv fn recipient_term(app: App) -> str {
+    let term = app.browse.filter.text.trim()
+    if term.starts_with("@") { term[1..term.len()].trim() } else { move term }
+}
+
+priv fn recipient_query(app: App) -> Option<u64> {
+    if app.browse.share.query is .Some(i) {
+        if i < app.browse.queries.len() && app.browse.queries[i].term == recipient_term(app) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_recipient(mut app: App) {
+    if !(app.page is .Share(_)) || app.web_user == 0 || app.api || app.offline { return }
+    let term = recipient_term(app)
+    app.browse.filtering = false
+    app.browse.filter.select_all = false
+    app.browse.share.query = .None
+    app.scroll = 0
+    if term.is_empty() { return }
+    let q = app.browse.queries.len()
+    for i in 0..q { if app.browse.queries[i].term == term { q = i; break } }
+    if q == app.browse.queries.len() { app.browse.queries.push(Query { term: move term }) }
+    if app.browse.queries[q].tabs[2].failed { app.browse.queries[q].tabs[2] = Listing {} }
+    app.browse.client_failed = false
+    app.browse.share.query = .Some(q)
+}
+
+priv fn share_candidates(app: App) -> Vec<u64> {
+    let result: Vec<u64> = []
+    let term = std.text.ascii_lower_str(recipient_term(app))
+    let available: Vec<u64> = []
+    if recipient_query(app) is .Some(q) { available = app.browse.queries[q].tabs[2].people.clone() }
+    else {
+        for chat in app.sync.messages { available.push(chat.person) }
+        let contacts: Set<u64> = Set.new()
+        for id in app.home.following_ids { let _ = contacts.insert(id) }
+        for p in 0..app.browse.people.len() {
+            if contacts.contains(app.browse.people[p].id) || !term.is_empty() { available.push(p) }
+        }
+    }
+    let seen: Set<u64> = Set.new()
+    let remote = recipient_query(app).is_some()
+    for p in available {
+        let person = app.browse.people[p]
+        if person.id == 0 || person.id == app.web_user || !seen.insert(person.id) { continue }
+        if !remote && !term.is_empty() && !std.text.ascii_lower_str("${person.name} ${person.handle}").contains(term) { continue }
+        result.push(p)
+    }
+    move result
+}
+
+priv fn share_with(mut app: App, p: u64) {
+    if app.web_user == 0 || app.api || app.offline || p >= app.browse.people.len() || app.social.op == SEND_NOTE { return }
+    let owner = app.browse.people[p].id
+    let link = shared_link(app)
+    if owner == app.web_user || owner == 0 || link.is_empty() { return }
+    go(mut app, .Conversation(p))
+    let existing = app.sync.draft.text.trim()
+    let body = if existing.is_empty() { link.clone() }
+               else if existing.split(" ").contains(link) { existing.clone() }
+               else { "$existing $link" }
+    if text_count(body) > 500 {
+        app.error = "Shorten your draft before adding the link."
+        return
+    }
+    app.sync.draft = Draft { track: owner, text: body.clone(), caret: body.len() }
+    app.sync.input = true
+}
+
+priv fn share_page(mut c: Canvas, app: App, n: u64, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let song = app.songs[n]
+    let top = y
+    text(x, top, w, 47, 26, 2, WHITE, "Share track")
+    top += 62
+    wash(x, top, w, 160, 14, song.cover)
+    cover(song, x + 16, top + 16, 128, 9)
+    let left = x + 164
+    let hot = hit(mut c, x + 16, top + 13, w - 36, 82, .Go(.Detail(n)))
+    text(left, top + 12, w - 191, 35, 22, 2, if hot { 0xffffff } else { 0xfff7fa }, song.title)
+    text(left, top + 48, w - 191, 25, 15, 1, 0xece4e9, song.artist)
+    fill_button(mut c, left, top + 99, 130, I_LINK, "Copy link", .CopyShare)
+    let share = app.browse.share
+    if share.at > 0 {
+        let caption = if share.timed { "From ${time_label(share.at)}" } else { "Start at ${time_label(share.at)}" }
+        muted_button(mut c, left + 142, top + 99, 156, if share.timed { I_CHECK } else { I_CLOCK_3 }, caption, .ShareTime)
+    }
+    if w > 858 { text(left + 315, top + 99, w - 506, 34, 13, 0, 0xf3ebef, shared_link(app)) }
+    top += 191
+    if app.web_user == 0 || app.api || app.offline || app.reconnect {
+        let label = if app.offline { "Go online" } else if app.reconnect { "Reconnect" } else { "Sign in" }
+        let action = if app.offline { Action.Offline } else if app.reconnect { Action.Web(9) } else { Action.Go(.Accounts) }
+        return top - y + content_message(mut c, x, top, w, I_MAIL, "Send in a message", "Connect with SoundCloud web sign-in to choose a recipient.", label, action)
+    }
+    text(x, top, w - 278, 34, 19, 1, WHITE, "Send in a message")
+    let field = std.num.clamp(w - 323, 173, 308)
+    filter_field(mut c, app, x + w - field - 96, top, field)
+    fill_button(mut c, x + w - 88, top, 88, I_SEARCH, "Find", .FindRecipient)
+    text(x, top + 42, w, 26, 13, 0, MUTED, "Choose a recipient. You can edit the message before sending.")
+    top += 82
+    let people = share_candidates(app)
+    let q = recipient_query(app)
+    let busy = if q.is_some() { app.jobs[QUERY_LIST] != 0 || app.jobs[PUBLIC_CLIENT] != 0 } else { app.sync.op == 28 }
+    if people.is_empty() {
+        if busy { skeleton(x, top, w, 3); return top - y + 210 }
+        if q is .Some(i) {
+            if app.browse.client_failed || app.browse.queries[i].tabs[2].failed {
+                return top - y + content_message(mut c, x, top, w, I_CLOUD_OFF, "Couldn’t search people", "Try the search again.", "Try again", .FindRecipient)
+            }
+            return top - y + content_message(mut c, x, top, w, I_SEARCH, "No people found", "Try another name or handle.", "Clear search", .ClearFilter)
+        }
+        let entered = !recipient_term(app).is_empty()
+        return top - y + content_message(mut c, x, top, w, I_USERS, if entered { "Find more people" } else { "Find someone on SoundCloud" },
+            "Search by name or artist handle to start a conversation.", if entered { "Search SoundCloud" } else { "Find someone" }, if entered { .FindRecipient } else { .Filter })
+    }
+    for p in people {
+        if top < c.bottom && top + 70 > c.clip_top {
+            let person = app.browse.people[p]
+            let over = hit(mut c, x, top, w, 70, .ShareWith(p))
+            if over { Desktop.box(x, top, w, 70, 9, HOVER) }
+            portrait(x + 8, top + 9, 50, person.avatar)
+            text(x + 74, top + 8, w - 214, 27, 15, 1, if over { RED } else { WHITE }, person.name)
+            text(x + 74, top + 34, w - 214, 24, 13, 0, MUTED, "@${person.handle}")
+            muted_button(mut c, x + w - 126, top + 18, 119, I_MAIL, "Message", .ShareWith(p))
+            Desktop.box(x, top + 69, w, 1, 0, EDGE)
+        }
+        top += 70
+    }
+    if q is .Some(i) { top += more_button(mut c, x, top, w, app.browse.queries[i].tabs[2], busy) }
+    else { top += inbox_end(mut c, app, x, top, w, 28) }
+    top - y + 10
+}

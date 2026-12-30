@@ -1,0 +1,113 @@
+namespace blooddrop
+
+priv fn upload_fixture() -> App needs { std.sys.Fs } fails { std.sys.IoError } {
+    let app = fake_account()?
+    app.web_mode = 15
+    app.web_key = app.profile
+    app.sync.op = MY_UPLOADS
+    app.sync.target = app.web_user
+    let data = std.bytes.of_str(r#"{"collection":[
+        {"id":98765431,"title":"Unlisted sample","sharing":"private","description":"Personal note","user_id":13,
+         "user":{"id":13},"duration":24000,"commentable":true,"streamable":true,"secret_token":"never-saved",
+         "permalink_url":"https://soundcloud.com/artist/sample/s-never-saved"},
+        {"id":92,"title":"Different account","sharing":"private","user":{"id":97}},
+        {"id":93,"title":"Mixed identity","sharing":"private","user_id":19,"user":{"id":13}},
+        {"id":94,"title":"Mixed track","sharing":"private","urn":"soundcloud:tracks:12","user":{"id":13}}
+    ]}"#)
+    assert !accept_session(mut app, MY_UPLOADS, data)
+    assert accept_session(mut app, 20, std.bytes.of_str(r#"{"id":13,"permalink":"artist","username":"A"}"#))
+    assert accept_session(mut app, MY_UPLOADS, data)
+    assert app.sync.uploads.len() == 1
+    move app
+}
+
+test "the owner listing ignores conflicting identities and keeps private data out of the public catalog" {
+    provide { std.sys.MemFs, Desktop } {
+        let app = upload_fixture()?
+        let n = app.sync.uploads[0]
+        assert app.songs[n].id == 98765431 && app.songs[n].url.is_empty()
+        assert private_song(app, n) && !can_stream(app.songs[n]) && !can_like(app, n)
+        assert !rows(app, .Library).contains(n) && !rows(app, .Search).contains(n)
+        press_like(mut app, n)
+        assert app.social.op == 0 && !has_like(app, n)
+        let pub = index_of(app, 87) ?? 0
+        assert can_like(app, pub)
+        app.songs[pub].uploader = app.web_user
+        assert !can_like(app, pub)
+        app.songs[pub].uploader = 0
+        app.songs[pub].url = "https://soundcloud.com/artist/sample"
+        assert !can_like(app, pub)
+        app.web_user = 98
+        assert !private_song(app, n) && !playable(app, n)
+    }
+}
+
+test "private discussion checks the active track, preserves confirmed hearts and requests fresh reactions" {
+    provide { std.sys.MemFs, Desktop } {
+        let app = upload_fixture()?
+        let n = app.sync.uploads[0]
+        app.page = .Detail(n)
+        open_private_upload(mut app, n)
+        assert app.detail.description == "Personal note" && needed_topic(app) == PRIVATE_DISCUSSION
+        app.sync.op = PRIVATE_DISCUSSION
+        let comments = std.bytes.of_str(r#"{"collection":[
+            {"id":541,"track_id":98765431,"timestamp":8521,"body":"Time check","user":{"id":13,"permalink":"artist"}},
+            {"id":542,"track_id":44,"body":"Wrong discussion","user":{"id":13}}
+        ]}"#)
+        receive_private_comments(mut app, comments)
+        assert app.detail.comments.is_empty()
+        app.sync.target = app.detail.id
+        receive_private_comments(mut app, comments)
+        assert app.detail.comments.len() == 1 && app.detail.comments[0].at == .Some(8521)
+        apply_reaction(mut app, 98765431, 541, true)
+        receive_private_comments(mut app, comments)
+        assert app.detail.comments[0].liked && app.detail.comments[0].artist_liked
+        assert app.detail.comments[0].likes == 1 && reaction_batch(app).len() == 1
+        app.sync.op = REACTIONS
+        let fresh = std.bytes.of_str(r#"{"collection":[{"id":"541","track_id":"98765431","likes_count":0,"liked":false,"creator_liked":false}]}"#)
+        assert accept_session(mut app, REACTIONS, fresh)
+        assert !app.detail.comments[0].liked && !app.detail.comments[0].artist_liked && reaction_batch(app).is_empty()
+    }
+}
+
+test "private playback grants belong to one selected song and never enter the saved session" {
+    provide { std.sys.MemFs } {
+        let app = upload_fixture()?
+        let n = app.sync.uploads[0]
+        assert can_play_upload(app, n) && playable(app, n)
+        app.sync.op = OWNER_STREAM
+        app.sync.target = 98765431
+        app.resolving = OWNER_STREAM
+        app.streaming = true
+        app.standby = false
+        app.prefs.queue = [98765431, 87]
+        app.prefs.cursor = 0
+        app.prefs.position = 1234
+        let grant = std.bytes.of_str(r#"{"owner":"13","id":"98765431","url":"https://media.sndcdn.com/song/playlist?sig=temporary"}"#)
+        assert owner_stream_url(app, grant).ends_with("sig=temporary")
+        app.sync.identity_ok = false
+        assert owner_stream_url(app, grant).is_empty()
+        app.sync.identity_ok = true
+        app.prefs.cursor = 1
+        assert owner_stream_url(app, grant).is_empty()
+        app.prefs.cursor = 0
+        app.web_key = 123
+        assert owner_stream_url(app, grant).is_empty()
+        app.web_key = app.profile
+        app.offline = true
+        assert owner_stream_url(app, grant).is_empty() && !playable(app, n)
+        app.offline = false
+        record_history(mut app)
+        assert !app.prefs.history.contains(98765431)
+        save(app)?
+        for path in ["library/index.json","library/home.json","session.json"] {
+            let raw = std.sys.Fs.read_text(".local/accounts/71/$path")?
+            for value in ["98765431","Unlisted sample","Personal note","never-saved","temporary"] {
+                assert !raw.contains(value)
+            }
+        }
+        let restored = std.json.decode<Session>(std.sys.Fs.read_text(".local/accounts/71/session.json")?)?
+        assert restored.queue.len() == 1 && restored.queue[0] == 87 && restored.position == 0
+        assert app.prefs.queue.len() == 2 && app.prefs.position == 1234
+    }
+}

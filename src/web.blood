@@ -1,0 +1,448 @@
+namespace blooddrop
+
+// Web sessions stay inside the account's own WebView2 profile. Only public
+// display data is copied into the native library, never response headers.
+priv struct Identity { id: u64, name: str, handle: str }
+
+priv fn identity(data: [u8]) -> Option<Identity> fails { std.json.Bad } {
+    let user = std.json.Cursor.new(data)
+    let id = resource_id(user, "users")
+    let handle = user.str_or("permalink", "")?
+    if !matches_resource(user, "users", id) || !public_link("https://soundcloud.com/$handle/profile") { return .None }
+    let name = user.str_or("username", "")?.replace("⠀", "").trim()
+    .Some(Identity { id, name: if name.is_empty() { handle.clone() } else { move name }, handle: move handle })
+}
+
+priv struct WebBatch {
+    kind: i32, tracks: Vec<Track> = [], cards: Vec<Card> = [],
+    ids: Vec<u64> = [], cursor: str = ""
+}
+
+priv fn public_artist(mut app: App, handle: str, likes: bool) needs { Desktop } {
+    if !public_link("https://soundcloud.com/$handle/tracks") {
+        app.error = "Enter a SoundCloud profile such as @artist."
+        return
+    }
+    show_artist(mut app, handle, if likes { 6 } else { 0 })
+}
+
+priv fn web_open(mut app: App, mode: i32) needs { Desktop } {
+    if app.api && (mode == 8 || mode == 9) { connect(mut app, 2); return }
+    if !app.api && app.web_user != 0 && (mode == 8 || (mode >= 1 && mode <= 3)) {
+        if mode == 8 { bootstrap(mut app) }
+        read_account(mut app, if mode == 8 { 20 } else { mode + 20 }, false)
+        return
+    }
+    if mode == 9 {
+        if app.web_user == 0 { return }
+        open_request(mut app, 5, "")
+        if app.web_mode == 5 && app.web_key == app.profile { app.stage = 0 }
+        return
+    }
+    let query = ""
+    if mode == 4 {
+        if app.query.trim().is_empty() { go(mut app, .Search); return }
+        let term = app.query.trim()
+        if term.starts_with("@") {
+            public_artist(mut app, term[1..term.len()].clone(), false)
+            return
+        }
+        std.url.encode_component(mut query, app.query.trim())
+    }
+    if mode == 13 || mode == 14 {
+        let artist = app.cloud.artist.clone()
+        public_artist(mut app, artist, mode == 14)
+        return
+    }
+    open_request(mut app, mode, query)
+}
+
+priv fn open_request(mut app: App, mode: i32, query: str) needs { Desktop } {
+    if app.social.op != 0 { app.error = "Wait for SoundCloud to confirm your change."; return }
+    if app.cloud.pending != 0 { return }
+    if mode == 15 && app.web_mode == 15 && app.web_key == app.profile && Desktop.site_reuse(app.profile, app.web_user) != 0 {
+        if app.sync.op == REACTIONS { app.detail.reaction_failed = false }
+        app.sync.op = 0
+        app.due = 0
+        return
+    }
+    if app.web_key != 0 && (app.due > 0 || app.web_mode == 15) && Desktop.web_cancel() != 0 {
+        if app.sync.op == REACTIONS { app.detail.reaction_failed = false }
+        app.sync.op = 0
+        app.web_key = 0
+        app.due = 0
+        app.verified = false
+        app.deferred.clear()
+    }
+    if app.web_key != 0 {
+        app.error = if app.due > 0 { "SoundCloud is still loading. Try again shortly." } else { "Close the current SoundCloud window first." }
+        return
+    }
+    if mode > 0 && mode < 10 && app.web_user == 0 && mode != 4 { go(mut app, .Accounts); return }
+    let key = if mode <= 0 { Desktop.profile_key() }
+              else if mode == 15 { app.profile }
+              else if app.api { std.u64.MAX }
+              else if mode == 4 || mode >= 11 || app.web_user == 0 { std.u64.MAX }
+              else { app.profile }
+    if Desktop.web_open(key, app.web_user, mode, std.sys.utf8_to_utf16_nul(query)) == 0 {
+        app.error = "Unable to open SoundCloud. Check WebView2."
+        return
+    }
+    app.web_key = key
+    app.web_mode = mode
+    app.verified = key == std.u64.MAX
+    app.deferred.clear()
+    app.received.clear()
+    app.cloud.requested = app.page
+    app.cloud.query = app.query.clone()
+    app.stage = if mode == 8 { 6 } else { mode }
+    app.due = if mode == 8 { std.perf.now_ns() + 8000000000 } else if mode >= 1 && mode <= 4 || (mode >= 11 && mode <= 14) { std.perf.now_ns() + 18000000000 } else { 0 }
+}
+
+priv fn auto_sync(mut app: App) needs { Desktop } {
+    if app.web_user > 0 && !app.offline && app.web_key == 0 { web_open(mut app, 8) }
+}
+
+priv fn stage_label(stage: i32) -> str {
+    match stage {
+        1 => "feed", 2 | 14 => "likes", 3 => "history", 4 => "results", 6 => "home", 11 => "playlist", 13 => "tracks", _ => "SoundCloud"
+    }
+}
+
+priv fn finish_web(mut app: App) needs { Desktop } {
+    app.sync.op = 0
+    app.sync.release = 0
+    app.due = 0
+    app.deferred.clear()
+    app.verified = false
+    Desktop.web_close()
+}
+
+// A single verified WebView supplies Home, Likes, History and Feed. The site
+// often sends more than one of these on the first page. Skip completed pages.
+priv fn next_stage(stage: i32, received: Vec<i32>) -> i32 {
+    let next = stage
+    loop {
+        next = match next { 6 => 2, 2 => 3, 3 => 1, _ => 0 }
+        if next == 0 || !received.contains(next) { return next }
+    }
+}
+
+priv fn advance_web(mut app: App) needs { Desktop } {
+    if !app.verified {
+        // Discover can render from cache without issuing /me. Give the
+        // account's Likes page a chance to verify before giving up. Keep
+        // all private results deferred across the navigation.
+        if app.web_mode == 8 && app.stage == 6 && Desktop.web_route(app.web_user, 2) != 0 {
+            app.stage = 2
+            app.due = std.perf.now_ns() + 10000000000
+            return
+        }
+        app.reconnect = true
+        app.error = "Session unverified. Reconnect for feed and history."
+        finish_web(mut app)
+        return
+    }
+    if !app.received.contains(app.stage) && !(app.web_mode == 8 && app.stage == 6) {
+        app.error = "Could not load ${stage_label(app.stage)}. Try refreshing."
+    }
+    if app.web_mode == 8 {
+        let next = next_stage(app.stage, app.received)
+        if next != 0 {
+            if Desktop.web_route(app.web_user, next) != 0 {
+                app.stage = next
+                app.due = std.perf.now_ns() + 12000000000
+                return
+            }
+            app.error = "Could not refresh SoundCloud."
+        }
+    }
+    finish_web(mut app)
+}
+
+priv fn web_track(mut list: Vec<Track>, item: std.json.Cursor, kind: i32) {
+    let obj = item.field("track") ?? (item.field("origin") ?? item)
+    if (remote_track(obj, kind == 2) ?? .None) is .Some(t) {
+        t.feed = kind == 1
+        t.recent = kind == 3
+        if kind == 1 && (item.str_or("type", "") ?? "").contains("repost") {
+            if (try item.field("user")) is .Ok(person) {
+                t.repost_by = person.str_or("username", "") ?? ""
+                t.repost_handle = person.str_or("permalink", "") ?? ""
+            }
+        }
+        list.push(move t)
+    }
+}
+
+priv fn web_tracks(data: [u8], kind: i32) -> Vec<Track> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(data)
+    let body = if kind == 12 { root.field("tracks")? } else { root }
+    let list = body.field("collection") ?? body
+    let tracks: Vec<Track> = []
+    while tracks.len() < 150 {
+        let .Some(row) = list.next_elem()? else { break }
+        if kind != 6 { web_track(mut tracks, row, kind); continue }
+        let .Ok(items) = try row.field("items")?.field("collection") else { continue }
+        while tracks.len() < 150 {
+            let .Some(item) = items.next_elem()? else { break }
+            web_track(mut tracks, item, kind)
+            let .Ok(songs) = try item.field("tracks") else { continue }
+            while tracks.len() < 150 {
+                let .Some(song) = songs.next_elem() ?? .None else { break }
+                web_track(mut tracks, song, kind)
+            }
+        }
+    }
+    move tracks
+}
+
+priv fn create_web_account(key: u64, user: Identity) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = profile_dir(key)
+    std.sys.Fs.make_dir_all("$dir/library")?
+    let index = Snapshot { name: user.name.clone(), tracks: [] }
+    let home = Discovery { handle: user.handle.clone() }
+    std.sys.write_text("$dir/library/index.json", std.json.encode(index))?
+    std.sys.write_text("$dir/library/home.json", std.json.encode(home))?
+    std.sys.write_text("$dir/web.txt", "${user.id}")?
+    std.sys.write_text("$dir/account.txt", user.name)?
+}
+
+priv fn public_metadata(t: Track) -> Remote {
+    Remote { id: t.id, title: t.title.clone(), artist: t.artist.clone(), duration: t.duration,
+        url: t.url.clone(), liked: t.liked, recent: t.recent, feed: t.feed, art: false, artwork: artwork_url(t.cover),
+        created: t.created.clone(), genre: t.genre.clone(), portrait: artwork_url(t.portrait), uploader: t.uploader,
+        repost_by: t.repost_by.clone(), repost_handle: t.repost_handle.clone(),
+        wave: if wave_link(t.wave_url) { t.wave_url.clone() } else { "" } }
+}
+
+priv fn cache_web_library(app: App) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tracks: Vec<Remote> = []
+    for t in app.songs {
+        if !can_stream(t) || (t.transient && !t.liked && !app.prefs.likes.contains(t.id) && !app.prefs.history.contains(t.id) && !app.prefs.queue.contains(t.id)) { continue }
+        tracks.push(public_metadata(t))
+    }
+    let index = Snapshot { name: app.user.clone(), tracks: move tracks }
+    std.sys.write_text("${profile_dir(app.profile)}/library/home.json", std.json.encode(app.home))?
+    std.sys.write_text("${profile_dir(app.profile)}/library/index.json", std.json.encode(index))?
+}
+
+priv fn merge_web_tracks(mut app: App, move tracks: Vec<Track>, kind: i32) {
+    let results: Vec<u64> = []
+    let order: Vec<u64> = []
+    for track in move tracks {
+        if kind == 2 && app.social.unliked.contains(track.id) { continue }
+        if !order.contains(track.id) { order.push(track.id) }
+        if track.stats is .Some(stat) {
+            let found = for i in 0..app.home.stats.len() {
+                if app.home.stats[i].id == stat.id { app.home.stats[i] = stat; break true }
+            } else { false }
+            if !found { app.home.stats.push(stat) }
+        }
+        let n = index_of(app, track.id) ?? app.songs.len()
+        if n == app.songs.len() {
+            track.transient = is_result(kind)
+            app.songs.push(move track)
+        }
+        else {
+            if !is_result(kind) { app.songs[n].transient = false }
+            if !track.cover.is_empty() { app.songs[n].cover = track.cover.clone() }
+            if track.stats.is_some() { app.songs[n].stats = track.stats }
+            app.songs[n].duration = track.duration
+            app.songs[n].title = track.title.clone()
+            app.songs[n].artist = track.artist.clone()
+            if !track.wave_url.is_empty() { app.songs[n].wave_url = track.wave_url.clone() }
+            if !track.portrait.is_empty() { app.songs[n].portrait = track.portrait.clone() }
+            if track.uploader > 0 { app.songs[n].uploader = track.uploader }
+            if !track.genre.is_empty() { app.songs[n].genre = track.genre.clone() }
+            if !track.created.is_empty() { app.songs[n].created = track.created.clone() }
+            if !track.repost_by.is_empty() {
+                app.songs[n].repost_by = track.repost_by.clone()
+                app.songs[n].repost_handle = track.repost_handle.clone()
+            }
+            if track.liked { app.songs[n].liked = true }
+            if track.recent { app.songs[n].recent = true }
+            if track.feed { app.songs[n].feed = true }
+        }
+        if !results.contains(n) { results.push(n) }
+    }
+    if kind == 1 { app.home.feed = order.clone() }
+    if kind == 2 {
+        let likes = app.social.liked.clone()
+        for id in order { if !likes.contains(id) { likes.push(id) } }
+        app.home.likes = move likes
+    }
+    if kind == 3 { app.home.recent = order.clone() }
+    if (kind == 11 || kind == 12) && app.requested_card < app.home.cards.len() {
+        for id in order {
+            if !app.home.cards[app.requested_card].ids.contains(id) { app.home.cards[app.requested_card].ids.push(id) }
+        }
+    }
+    if is_result(kind) {
+        app.cloud.results = move results
+        app.cloud.kind = kind
+        go(mut app, .Cloud)
+    }
+}
+
+priv fn is_result(kind: i32) -> bool { kind == 4 || kind == 13 || kind == 14 }
+
+priv fn apply_batch(mut app: App, move batch: WebBatch) {
+    let kind = batch.kind
+    if kind == 16 || kind == 17 || kind == 18 {
+        apply_ids(mut app, match kind { 16 => 31, 17 => 32, _ => 33 }, move batch.ids, batch.cursor.is_empty(), false)
+        return
+    }
+    if kind == 2 { app.sync.cursors[22] = batch.cursor.clone() }
+    if is_result(kind) && (app.page != app.cloud.requested || app.query != app.cloud.query) {
+        app.received.push(kind)
+        app.due = std.perf.now_ns()
+        return
+    }
+    if !batch.cards.is_empty() { merge_cards(mut app.home, move batch.cards) }
+    let populated = !batch.tracks.is_empty()
+    if populated || is_result(kind) { merge_web_tracks(mut app, move batch.tracks, kind) }
+    let received = if kind == 12 && populated { 11 } else { kind }
+    if !app.received.contains(received) { app.received.push(received) }
+    if received == app.stage {
+        app.due = std.perf.now_ns() + if received == 6 || received == 11 { 1100000000u64 } else { 400000000u64 }
+    }
+}
+
+// Keep the original response type while waiting for /me. Never apply a
+// response to a different account or write to a snapshot during guest search.
+priv fn web_receive(mut app: App) needs { Desktop, AudioHost, std.sys.Fs } {
+    let length = Desktop.web_pending()
+    if length <= 0 { return }
+    let buf: Vec<u8> = Vec.filled(length.to_u64(), 0)
+    let key: u64 = 0
+    let size: i32 = 0
+    let kind = Desktop.web_take(mut buf, mut key, mut size)
+    web_event(mut app, key, kind, buf[0..size.to_u64()])
+}
+
+priv fn web_event(mut app: App, key: u64, kind: i32, data: [u8]) needs { Desktop, AudioHost, std.sys.Fs } {
+    if key == 0 || app.web_key != key { return }
+    if kind == -1 {
+        if app.sync.op == OWNER_STREAM && app.resolving == OWNER_STREAM {
+            stream_error(mut app, "The SoundCloud session closed during playback setup.")
+        }
+        app.sync.op = 0
+        app.web_key = 0
+        app.verified = false
+        app.deferred.clear()
+        app.due = 0
+        if app.sync.after_login {
+            app.sync.after_login = false
+            auto_sync(mut app)
+        }
+        return
+    }
+    if app.sync.after_login { return }
+    if kind < 0 {
+        if kind == -401 && app.web_mode == 0 { return }
+        if kind == -401 && key == app.profile { app.reconnect = true }
+        app.error = match kind {
+            -401 if app.web_mode == -1 => "SoundCloud rejected this token. Sign in or import a current token.",
+            -401 => "Sign in to SoundCloud to reconnect this account.",
+            -403 => "SoundCloud declined this request.",
+            -429 => "SoundCloud rate limit reached. Try again later.",
+            _ => "Could not open this session. Check WebView2 and the token."
+        }
+        if app.due != 0 { finish_web(mut app) }
+        return
+    }
+    if app.web_mode == 15 {
+        if key == app.profile && app.sync.op > 0 && kind >= 20 && kind <= LAST_TOPIC {
+            receive_account(mut app, kind, data)
+        }
+        return
+    }
+    if kind == 7 && key == app.profile && app.web_mode == 7 {
+        app.verified = false
+        app.web_key = 0
+        activate(mut app, 0)
+        go(mut app, .Accounts)
+        return
+    }
+    if kind == 5 {
+        let who = identity(data) ?? .None
+        let .Some(user) = who else { return }
+        let login = app.web_mode <= 0
+        if key != app.profile && login {
+            if std.sys.Fs.exists(profile_dir(key)) ?? true {
+                app.error = "This account folder already exists."
+                return
+            }
+            create_web_account(key, user) catch { std.sys.IoError { .. } => {
+                app.error = "Could not save the signed-in account."
+                return
+            } }
+            let waiting = std.mem.take(mut app.deferred)
+            activate(mut app, key)
+            if key != app.profile { Desktop.web_close(); return }
+            app.web_key = key
+            app.deferred = move waiting
+        }
+        if user.id != app.web_user || key != app.profile {
+            app.error = "Different account detected. Add it as a new account."
+            finish_web(mut app)
+            return
+        }
+        app.verified = true
+        app.reconnect = false
+        app.home.avatar = artwork(std.json.Cursor.new(data))
+        app.home.handle = user.handle.clone()
+        app.user = user.name.clone()
+        if login || (app.web_mode == 5 && app.web_key == app.profile && app.stage == 0) {
+            app.sync.after_login = true
+            finish_web(mut app)
+            return
+        }
+        let pending = std.mem.take(mut app.deferred)
+        for batch in move pending { apply_batch(mut app, move batch) }
+    } else {
+        let batch = WebBatch { kind }
+        if kind == 6 || kind == 9 || kind == 10 {
+            batch.cards = web_cards(data, kind) ?? []
+        }
+        if kind == 2 || kind == 16 || kind == 17 || kind == 18 {
+            batch.cursor = continuation(std.json.Cursor.new(data).str_or("next_href", "") ?? "")
+        }
+        if kind >= 16 && kind <= 18 {
+            let .Ok(ids) = try read_ids(data) else { return }
+            batch.ids = move ids
+        } else if kind != 9 && kind != 10 {
+            let .Ok(tracks) = try web_tracks(data, kind) else { return }
+            batch.tracks = move tracks
+        }
+        if !app.verified {
+            if app.deferred.len() < 12 { app.deferred.push(move batch) }
+            return
+        }
+        if key != std.u64.MAX && (key != app.profile || app.web_user == 0) { return }
+        apply_batch(mut app, move batch)
+    }
+    if app.web_user != 0 && app.verified && key == app.profile {
+        cache_web_library(app) catch { std.sys.IoError { .. } => {
+            app.error = "Could not save SoundCloud tracks on this device."
+        } }
+    }
+    if !is_result(kind) { seed_queue(mut app) }
+}
+
+priv fn seed_queue(mut app: App) needs { AudioHost } {
+    if !app.playing && !app.offline && app.standby {
+        let queue: Vec<u64> = []
+        for t in app.songs { if can_stream(t) { queue.push(t.id) } }
+        if !queue.is_empty() {
+            app.standby = false
+            app.prefs.queue = move queue
+            app.prefs.cursor = 0
+            app.original = []
+            let message = std.mem.take(mut app.error)
+            load_track(mut app, false)
+            app.error = move message
+        }
+    }
+}

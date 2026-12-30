@@ -1,0 +1,197 @@
+namespace blooddrop
+
+@derive(Copy)
+priv struct ArtistCount { song: u64, count: u64 }
+
+priv fn artist_counts(app: App) -> Vec<ArtistCount> {
+    let counts: Vec<ArtistCount> = []
+    let by_name: Map<str, u64> = Map.new()
+    for n in rows(app, .History) {
+        let song = app.songs[n]
+        if song.id >= LOCAL_BASE || song.artist.is_empty() || song.artist == "SoundCloud" { continue }
+        let handle = track_handle(song)
+        let key = if handle.is_empty() { song.artist.clone() } else { "@$handle" }
+        if by_name.get_cloned(key) is .Some(i) {
+            counts[i].count += 1
+        } else {
+            by_name.insert(move key, counts.len())
+            counts.push(ArtistCount { song: n, count: 1 })
+        }
+    }
+    counts.sort_by { a, b => b.count.cmp(a.count) }
+    move counts
+}
+
+priv struct UploadStats {
+    tracks: Vec<u64> = []
+    plays: u64 = 0, likes: u64 = 0, reposts: u64 = 0, comments: u64 = 0
+}
+
+priv fn upload_stats(app: App) -> UploadStats {
+    let result = UploadStats {}
+    if !valid_artist(app.home.handle) { return move result }
+    let profile = person_index(app, app.home.handle)
+    let candidates: Vec<u64> = []
+    if profile is .Some(p) {
+        if app.browse.people[p].tabs[2].loaded { candidates = app.browse.people[p].tabs[2].songs.clone() }
+    }
+    if candidates.is_empty() {
+        let prefix = "https://soundcloud.com/${app.home.handle}/"
+        for n in 0..app.songs.len() { if app.songs[n].url.starts_with(prefix) { candidates.push(n) } }
+    }
+    let scores: Vec<ArtistCount> = []
+    for n in candidates {
+        let t = app.songs[n]
+        if t.uploader != 0 && app.web_user != 0 && t.uploader != app.web_user { continue }
+        if track_handle(t) != app.home.handle { continue }
+        if song_stats(app, n) is .Some(stat) {
+            scores.push(ArtistCount { song: n, count: stat.plays })
+            result.plays += stat.plays
+            result.likes += stat.likes
+            result.reposts += stat.reposts
+            result.comments += stat.comments
+        }
+    }
+    scores.sort_by { a, b => b.count.cmp(a.count) }
+    for entry in scores { result.tracks.push(entry.song) }
+    move result
+}
+
+priv fn insight_banner(mut c: Canvas, app: App, summary: UploadStats, recent: Vec<u64>, x: i32, y: i32, w: i32) needs { Desktop } {
+    let artist = !summary.tracks.is_empty()
+    let list = if artist { summary.tracks } else { recent }
+    let art = if list.is_empty() { "" } else { app.songs[list[0]].cover.clone() }
+    wash(x, y, w, 179, 14, art)
+    let tiles = std.num.min(list.len().to_i32(), std.num.clamp((w - 631) / 64, 0, 4))
+    let right = x + w - 24
+    for i in 0..tiles {
+        let ix = tiles - 1 - i
+        let n = list[ix.to_u64()]
+        let d = 127 - ix * 14
+        let left = right - d - i * 47
+        let top = y + (179 - d) / 2
+        let over = hit(mut c, left, top, d, d, .Go(.Detail(n)))
+        Desktop.box(left - 2, top - 2, d + 4, d + 4, 12, if over { 0xffffff } else { 0x252229 })
+        cover(app.songs[n], left, top, d, 11)
+    }
+    let end = if tiles == 0 { right } else { right - 127 - (tiles - 1) * 47 - 24 }
+    let span = end - x - 24
+    text(x + 24, y + 15, span, 37, 26, 2, 0xffffff, if artist { "Track performance" } else { "Your listening" })
+    if artist {
+        let count = summary.tracks.len()
+        let sub = if count == 1 { "Lifetime totals for 1 public track" } else { "Lifetime totals across $count loaded public tracks" }
+        text(x + 24, y + 52, span, 24, 14, 0, 0xece7ea, sub)
+        let keys = ["Plays", "Likes", "Reposts", "Comments"]
+        let codes = [I_PLAY, I_HEART, I_REPOST, I_COMMENT]
+        let counts = [summary.plays, summary.likes, summary.reposts, summary.comments]
+        let d = span / 4
+        for i in 0..4u64 {
+            let left = x + 24 + d * i.to_i32()
+            Desktop.glyph(left + 8, y + 106, 14, codes[i], 0xe7dee6)
+            text(left + 22, y + 95, d - 25, 22, 13, 1, 0xf5eff5, keys[i])
+            text(left, y + 115, d - 5, 44, 26, 2, 0xffffff, compact(counts[i]))
+        }
+    } else {
+        text(x + 24, y + 52, span, 24, 14, 0, 0xece7ea, "Your library and history on this device")
+        totals(mut c, app, x + 24, y + 94, std.num.min(650, span))
+    }
+}
+
+priv fn artist_chart(mut c: Canvas, app: App, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    title_line(mut c, x, y, w, "Artists in your history", I_USERS, .Go(.History))
+    let counts = artist_counts(app)
+    if counts.is_empty() {
+        return 39 + content_message(mut c, x, y + 39, w, I_AUDIO_LINES, "No listening history yet", "Play a SoundCloud track to see it here.", "Discover music", .Go(.Home))
+    }
+    text(x, y + 38, w, 29, 13, 0, MUTED, "Distinct tracks in your SoundCloud history")
+    let top = y + 73
+    for i in 0..std.num.min(10, counts.len()) {
+        let entry = counts[i]
+        let n = entry.song
+        let over = hit(mut c, x, top, w, 61, .Artist(n))
+        if over { Desktop.box(x, top, w, 61, 7, HOVER) }
+        let t = app.songs[n]
+        if t.portrait.is_empty() { cover(t, x + 4, top + 8, 44, 22) }
+        else { portrait(x + 4, top + 8, 44, t.portrait) }
+        text(x + 62, top + 4, w - 130, 29, 15, 1, if over { RED } else { WHITE }, t.artist)
+        right(x + w - 60, top + 4, 49, 29, 14, SOFT, "${entry.count}")
+        let span = w - 75
+        Desktop.box(x + 62, top + 40, span, 5, 2, TRACK_BASE)
+        Desktop.box(x + 62, top + 40, std.num.max(5, (entry.count * span.to_u64() / counts[0].count).to_i32()), 5, 2, RED)
+        top += 62
+    }
+    top - y
+}
+
+priv fn insights(mut c: Canvas, app: App, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let summary = upload_stats(app)
+    let recent = rows(app, .History)
+    let artist = !summary.tracks.is_empty()
+    let profile = person_index(app, app.home.handle)
+    text(x, y, w - 164, 46, 26, 2, WHITE, "Insights")
+    if artist || app.web_user > 0 { muted_button(mut c, x + w - 142, y + 7, 142, I_USER, "View profile", .Go(.Profile)) }
+    else { muted_button(mut c, x + w - 127, y + 7, 127, I_UPLOAD, "Upload", .Go(.Upload)) }
+    insight_banner(mut c, app, summary, recent, x, y + 62, w)
+    let top = y + 266
+    let split = w >= 786
+    let width = if split { (w - 54) * 54 / 100 } else { w }
+    let start = top
+    if artist {
+        let more = if profile is .Some(p) { Action.Go(.Creator(p, 2)) } else { Action.Go(.Profile) }
+        title_line(mut c, x, top, width, "Your tracks by plays", I_CHART, more)
+        top += 44
+        for n in summary.tracks {
+            if top < c.bottom && top + 71 > c.clip_top {
+                let song = app.songs[n]
+                let over = hit(mut c, x, top, width, 69, .Go(.Detail(n)))
+                if over { Desktop.box(x, top, width, 69, 7, HOVER) }
+                cover(song, x + 4, top + 8, 53, 6)
+                text(x + 71, top + 6, width - 83, 27, 15, 1, if over { RED } else { WHITE }, song.title)
+                if song_stats(app, n) is .Some(stat) {
+                    let bar = width - 77
+                    let max = song_stats(app, summary.tracks[0]) ?? stat
+                    let px = (stat.plays * bar.to_u64() / std.num.max(max.plays, 1)).to_i32()
+                    track_metrics(mut c, x + 71, top + 31, bar, stat, .None)
+                    Desktop.box(x + 71, top + 58, bar, 3, 1, TRACK_BASE)
+                    if px > 0 { Desktop.box(x + 71, top + 58, px, 3, 1, RED) }
+                }
+            }
+            top += 71
+        }
+        if profile is .Some(p) {
+            top += more_button(mut c, x, top, width, app.browse.people[p].tabs[2], app.jobs[ARTIST_LIST] != 0)
+        }
+        top += 22
+        title_line(mut c, x, top, width, "Your library", I_LIBRARY, .Go(.Library))
+        totals(mut c, app, x, top + 48, width)
+        top += 134
+    } else if app.web_user > 0 && !app.offline {
+        if app.jobs[ARTIST_LIST] != 0 || app.jobs[ARTIST_META] != 0 {
+            skeleton(x, top, width, 2)
+            top += 148
+        } else {
+            let failed = if profile is .Some(p) { app.browse.people[p].failed || app.browse.people[p].tabs[2].failed } else { false }
+            title_line(mut c, x, top, width, "Track performance", I_CHART, .None)
+            text(x, top + 44, width, 26, 14, 0, MUTED, if failed { "Couldn’t load your public tracks." } else { "Publish a public track to see its plays, likes and comments." })
+            if failed { muted_button(mut c, x, top + 80, 131, I_REFRESH_CW, "Try again", .RetryBrowse) }
+            else { fill_button(mut c, x, top + 80, 134, I_UPLOAD, "Upload", .Go(.Upload)) }
+            top += 143
+        }
+    }
+    if !recent.is_empty() {
+        title_line(mut c, x, top, width, "Recently played", I_HISTORY, .Go(.History))
+        top += 42
+        for i in 0..std.num.min(recent.len(), 6) {
+            if top < c.bottom && top + 60 > c.clip_top { mini_track(mut c, app, recent[i], x, top, width) }
+            top += 60
+        }
+    }
+    if split && top > start {
+        let chart = artist_chart(mut c, app, x + width + 54, start, w - width - 54)
+        let h = std.num.max(chart, top - start)
+        Desktop.box(x + width + 27, start + 7, 1, h - 8, 0, EDGE)
+        return start + h - y + 18
+    }
+    if top > start { top += 25 }
+    top + artist_chart(mut c, app, x, top, w) - y + 21
+}

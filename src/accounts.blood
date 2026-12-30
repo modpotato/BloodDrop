@@ -1,0 +1,129 @@
+namespace blooddrop
+
+// Both web accounts and offline libraries use numeric directories.
+priv struct Account { key: u64, name: str, signed: bool = false, api: bool = false }
+
+priv fn profile_dir(key: u64) -> str {
+    if key == 0 { ".local" } else { ".local/accounts/$key" }
+}
+
+priv fn profiles() -> Vec<Account> needs { std.sys.Fs } {
+    let home = std.sys.Fs.read_text(".local/library/home.json") ?? ""
+    let data = std.json.decode<Discovery>(home) ?? Discovery {}
+    let title = if data.handle.is_empty() { "Local library" } else { data.handle.clone() }
+    let accounts: Vec<Account> = [Account { key: 0, name: move title }]
+    for entry in (std.sys.Fs.list(".local/accounts") ?? []) {
+        let key = std.num.parse_u64(entry.name) ?? 0
+        if key == 0 || entry.kind != .Dir || entry.name != "$key" { continue }
+        let dir = profile_dir(key)
+        let name = std.sys.Fs.read_text("$dir/account.txt") ?? ""
+        if !name.is_empty() && (std.sys.Fs.exists("$dir/library/index.json") ?? false) {
+            accounts.push(Account { key, name: move name, signed: std.sys.Fs.exists("$dir/web.txt") ?? false,
+                api: std.sys.Fs.exists("$dir/api.txt") ?? false })
+        }
+    }
+    move accounts
+}
+
+priv fn restore() -> App needs { std.sys.Fs } {
+    let last = std.sys.Fs.read_text(".local/active.txt") ?? ""
+    let key = std.num.parse_u64(last) ?? 0
+    let accounts = profiles()
+    let active: u64 = 0
+    for a in accounts { if a.key == key { active = key } }
+    let app = restore_profile(active)
+    app.accounts = move accounts
+    move app
+}
+
+priv fn activate(mut app: App, key: u64) needs { std.sys.Fs, AudioHost, Desktop } {
+    if app.cloud.pending != 0 || app.social.op != 0 {
+        app.error = "Wait for the current request to finish."
+        return
+    }
+    if app.profile == key { go(mut app, .Home); return }
+    if app.playing && !app.streaming { app.prefs.position = audio_position() }
+    save(app) catch { std.sys.IoError { .. } => {
+        app.error = "Could not save the current library."
+        return
+    } }
+    let next = restore_profile(key)
+    if key != 0 && next.web_user == 0 && rows(next, .Library).is_empty() {
+        app.error = "Could not open this library."
+        return
+    }
+    next.accounts = profiles()
+    next.muted = app.muted
+    std.sys.write_text(".local/active.txt", "$key") catch { std.sys.IoError { .. } => {
+        app.error = "Could not save the selected account."
+        return
+    } }
+    AudioHost.cancel()
+    Desktop.discard_upload()
+    app = move next
+    load_track(mut app, false)
+}
+
+priv fn account_summary(mut c: Canvas, app: App, x: i32, y: i32, w: i32) needs { Desktop } {
+    let active = app.web_user > 0
+    let a = avatar(app)
+    wash(x, y, w, 192, 14, a)
+    if !image(x + 20, y + 27, 65, 65, 33, -1, a) {
+        Desktop.box(x + 20, y + 27, 65, 65, 33, SELECTED)
+        Desktop.glyph(x + 52, y + 59, 26, I_USER, WHITE)
+    }
+    text(x + 101, y + 31, w - 120, 30, 19, 2, WHITE, account_name(app))
+    text(x + 101, y + 61, w - 119, 25, 13, 0, SOFT, if active { "@${app.home.handle}" } else { "On this device" })
+    if active {
+        fill_button(mut c, x + 18, y + 129, (w - 46) / 2, I_USER, "Profile", .Go(.Profile))
+        muted_button(mut c, x + (w + 10) / 2, y + 129, (w - 46) / 2, I_CHART, "Insights", .Go(.Insights))
+    } else { muted_button(mut c, x + 18, y + 129, w - 36, I_LIBRARY_BIG, "Your library", .Go(.Library)) }
+    title_line(mut c, x, y + 214, w, "Library", I_LIBRARY, .Go(.Library))
+    totals(mut c, app, x, y + 264, w)
+}
+
+priv fn accounts_page(mut c: Canvas, app: App, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let signed = app.web_user != 0
+    let top = y
+    if signed {
+        text(x, top, w, 29, 19, 1, WHITE, if app.reconnect { "Reconnect your account" } else { "Connected account" })
+        let note = if app.reconnect { "Sign in again to refresh this library." }
+                   else if app.api { "Developer API  ·  @${app.home.handle}" }
+                   else { "SoundCloud  ·  @${app.home.handle}" }
+        text(x, top + 33, w, 24, 14, 0, SOFT, note)
+        if app.offline { fill_button(mut c, x, top + 75, 161, I_CLOUD, "Go online", .Offline) }
+        else if app.reconnect { fill_button(mut c, x, top + 75, 161, I_CLOUD, "Reconnect", .Web(9)) }
+        else { fill_button(mut c, x, top + 75, 161, I_REFRESH_CW, "Refresh library", .Web(8)) }
+        if !app.api { muted_button(mut c, x + 171, top + 75, 165, I_EXTERNAL_LINK, "Account security", .Web(6)) }
+        muted_button(mut c, x + w - 119, top + 75, 119, I_ARROW_RIGHT, "Sign out", .Web(7))
+        top += 143
+    }
+    text(x, top, w, 29, 19, 1, WHITE, if signed { "Add another account" } else { "Connect SoundCloud" })
+    text(x, top + 33, w, 23, 14, 0, SOFT, "Each account has its own library, queue and listening history.")
+    fill_button(mut c, x, top + 73, 216, I_CLOUD, "Sign in with SoundCloud", .Web(0))
+    muted_button(mut c, x + 226, top + 73, 142, I_PLUS, "Import token", .Web(-1))
+    top += 132
+    if Desktop.cloud_ready() != 0 {
+        inline_link(mut c, x, top - 10, 215, "Connect developer API token", .ApiConnect)
+        top += 36
+    }
+    title_line(mut c, x, top, w, "Profiles on this device", I_USERS, .None)
+    top += 45
+    for a in app.accounts {
+        let selected = a.key == app.profile
+        let over = hit(mut c, x, top, w, 62, if selected { .Go(.Profile) } else { .Switch(a.key) })
+        if over || selected { Desktop.box(x, top, w, 62, 9, if over { HOVER } else { SURFACE }) }
+        let path = if selected { avatar(app) } else { "${profile_dir(a.key)}/library/avatar.jpg" }
+        if !image(x + 12, top + 11, 40, 40, 20, -1, path) {
+            Desktop.box(x + 12, top + 11, 40, 40, 20, if selected { SELECTED } else { MENU })
+            Desktop.glyph(x + 32, top + 31, 18, if a.signed { I_USER } else { I_HARD_DRIVE }, WHITE)
+        }
+        text(x + 68, top + 8, w - 175, 25, 15, 1, WHITE, a.name)
+        let caption = if a.api { "Developer API" } else if a.signed { "SoundCloud" } else if a.key == 0 { "Local files" } else { "Offline library" }
+        text(x + 68, top + 31, w - 175, 22, 13, 0, MUTED, caption)
+        right(x + w - 109, top, 71, 62, 13, if selected { RED } else { SOFT }, if selected { "Active" } else { "Switch" })
+        Desktop.glyph(x + w - 22, top + 31, 16, if selected { I_CIRCLE_CHECK } else { I_CHEVRON_RIGHT }, if selected { RED } else { SOFT })
+        top += 68
+    }
+    top + 16 - y
+}

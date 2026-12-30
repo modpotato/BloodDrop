@@ -1,0 +1,285 @@
+namespace blooddrop
+
+priv fn fake_account() -> App needs { std.sys.Fs } fails { std.sys.IoError } {
+    create_web_account(71, Identity { id: 13, name: "A", handle: "artist" })?
+    let app = restore_profile(71)
+    let t = Track { id: 87, artist: "User", title: "Test", duration: 100000,
+        url: "https://soundcloud.com/user/track", stats: .Some(Stats { id: 87, plays: 16, comments: 1, likes: 3, reposts: 1 }) }
+    merge_web_tracks(mut app, [move t], 15)
+    app.detail = TrackPage { id: 87, details: true }
+    app.social = Social { key: 71, owner: 13, target: 87 }
+    move app
+}
+
+test "remote likes commit across the app only on an acknowledged write" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        let n = index_of(app, 87) ?? 0
+        for code in [401i32, 403, 409, 429, 598] {
+            app.social.op = LIKE
+            change_complete(mut app, code, 0)
+            assert !has_like(app, n) && !app.error.is_empty() && app.social.op == 0
+        }
+        app.social.op = LIKE
+        change_complete(mut app, 200, 0)
+        assert has_like(app, n) && rows(app, .Likes).len() == 1 && app.home.likes[0] == 87
+        assert app.prefs.likes.is_empty() && app.prefs.unlikes.is_empty()
+        assert rows(restore_profile(71), .Likes).len() == 1
+        if song_stats(app, n) is .Some(s) { assert s.likes == 4 } else { assert false }
+        app.social.op = UNLIKE
+        change_complete(mut app, 204, 0)
+        assert !has_like(app, n) && rows(app, .Likes).is_empty()
+        let late = app.songs[n].clone()
+        late.liked = true
+        merge_web_tracks(mut app, [move late], 2)
+        assert !has_like(app, n) && rows(restore_profile(71), .Likes).is_empty()
+    }
+}
+
+test "unconfirmed timed comments remain private and retry keeps the original timestamp" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        app.social.draft = Draft { track: 87, text: "Hi \"🩸\"!", time: 32123 }
+        let payload = api_comment(app.social.draft)
+        let posted = std.json.Cursor.new(payload).field("comment")?
+        assert posted.u64_or("timestamp", 0)? == 32123
+        assert posted.str_or("body", "")? == app.social.draft.text
+        app.social.sent = app.social.draft.clone()
+        for status in [422i32, 598, 201] {
+            app.social.op = COMMENT
+            change_complete(mut app, status, 0)
+            assert app.detail.comments.len() == 0 && !app.social.draft.text.is_empty()
+        }
+        app.social.op = COMMENT
+        change_complete(mut app, 201, 123)
+        assert app.detail.comments.len() == 1 && app.detail.comments[0].at == .Some(32123)
+        assert app.detail.comments[0].owner == 13 && app.detail.comments[0].id == 123
+        assert app.social.draft.text.is_empty()
+        assert !std.sys.Fs.read_text(".local/accounts/71/library/index.json")?.contains("🩸")
+        let body = api_comment(Draft { text: "untimed" })
+        assert !(std.text.from_utf8_slice(body) ?? "").contains("timestamp")
+    }
+}
+
+test "comments are scoped to track and profile and edit Unicode safely" {
+    provide { std.sys.MemFs, Desktop } {
+        let app = fake_account()?
+        change_draft(mut app.social, 87)
+        for ch in "a🩸z".chars() { type_comment(mut app.social.draft, ch) }
+        comment_key(mut app, 37, false)
+        comment_key(mut app, 8, false)
+        assert app.social.draft.text == "az" && app.social.draft.caret == 1
+        type_comment(mut app.social.draft, 0x1fa78)
+        assert app.social.draft.text == "a🩸z"
+        app.social.sent = app.social.draft.clone()
+        change_draft(mut app.social, 91)
+        type_comment(mut app.social.draft, 65)
+        app.social.op = COMMENT
+        app.social.key = 72
+        change_complete(mut app, 201, 7)
+        assert app.detail.comments.is_empty() && app.social.draft.text == "A"
+        change_draft(mut app.social, 87)
+        assert app.social.draft.text == "a🩸z"
+        comment_key(mut app, 65, true)
+        for i in 0..506 { type_comment(mut app.social.draft, 65) }
+        assert text_count(app.social.draft.text) == 500
+    }
+}
+
+test "reposts and follows require the selected account and survive a restart" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        app.social.op = REPOST
+        change_complete(mut app, 204, 0)
+        assert restore_profile(71).home.reposts.contains(87)
+        let card = Card { group: "suggested", title: "Example", caption: "", url: "https://soundcloud.com/user",
+            artwork: "https://i1.sndcdn.com/avatars-123-large.jpg", image: 0, ids: [], followers: 78, uploads: 1 }
+        app.social.person = .Some(card.clone())
+        app.social.op = FOLLOW
+        change_complete(mut app, 201, 0)
+        assert group_ids(restore_profile(71), "following").len() == 1
+        app.social.person = .Some(card.clone())
+        app.social.op = UNFOLLOW
+        change_complete(mut app, 204, 0)
+        assert group_ids(app, "following").is_empty()
+    }
+}
+
+test "reply targets the chosen listener and timestamp without automatically submitting" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        let n = index_of(app, 87) ?? 0
+        app.detail.comments = [Comment { id: 99, owner: 823, handle: "somebody", name: "Someone", avatar: "", age: "Today", body: "Great!", at: .Some(18250) }]
+        app.scroll = 145
+        mention_listener(mut app, n, 0)
+        assert app.social.draft.text == "@somebody " && app.social.editor
+        assert app.social.draft.time == 18250 && app.social.op == 0 && app.scroll == 0
+        type_comment(mut app.social.draft, 65)
+        mention_listener(mut app, n, 0)
+        assert app.social.draft.text == "@somebody A"
+        app.detail.commentable = false
+        app.social.draft = Draft { track: 87 }
+        mention_listener(mut app, n, 0)
+        assert app.social.draft.text.is_empty()
+    }
+}
+
+test "a confirmed heart on an item found by search is restored after closing" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        let n = catalog_song(mut app, Track { id: 210, title: "Selected", artist: "Artist", url: "https://soundcloud.com/artist/selected" })
+        app.social.target = 210
+        app.social.op = LIKE
+        change_complete(mut app, 200, 0)
+        assert app.songs[n].liked
+        let after = restore_profile(71)
+        let .Some(index) = index_of(after, 210) else { assert false; return }
+        assert has_like(after, index)
+    }
+}
+
+test "publishing uses a private draft by default and requires a matching receipt" {
+    let upload = make_upload("étude.live.wav", 42224)
+    assert upload.hidden && upload.inputs[0].text == "étude.live"
+    assert upload.inputs[0].caret == upload.inputs[0].text.len()
+    let valid = std.bytes.of_str(r#"{"urn":"soundcloud:tracks:144","user":{"id":13},"sharing":"private"}"#)
+    assert upload_receipt(valid, 13, true) == 144
+    assert upload_receipt(valid, 13, false) == 0
+    assert upload_receipt(valid, 99, true) == 0
+    assert upload_receipt(std.bytes.of_str(r#"{"id":14,"user_id":12,"sharing":"private","user":{"id":13}}"#), 13, true) == 0
+}
+
+test "comment confirmations reject the wrong account, track or resource kind" {
+    let valid = std.bytes.of_str(r#"{"comment":{"urn":"soundcloud:comments:19","user":{"id":13},"track_urn":"soundcloud:tracks:87"}}"#)
+    assert comment_receipt(valid, 13, 87) == 19
+    assert comment_receipt(valid, 11, 87) == 0
+    assert comment_receipt(valid, 13, 88) == 0
+    assert comment_receipt(std.bytes.of_str(r#"{"id":29,"user_id":13,"track_id":87}"#), 13, 87) == 29
+    assert comment_receipt(std.bytes.of_str(r#"{"id":29,"user_id":13,"user":{"id":14}}"#), 13, 87) == 0
+    assert comment_receipt(std.bytes.of_str(r#"{"id":29,"track_id":14}"#), 13, 87) == 0
+    assert comment_receipt(std.bytes.of_str(r#"{"id":29,"urn":"soundcloud:tracks:29"}"#), 13, 87) == 0
+    assert comment_receipt(std.bytes.of_str(r#"{"id":29,"urn":"soundcloud:comments:2"}"#), 13, 87) == 0
+}
+
+test "marking a time for a comment never seeks or sends a draft" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        let n = index_of(app, 87) ?? 0
+        app.social.draft = Draft { track: 87, text: "hello", caret: 5 }
+        let current_pos = app.prefs.position
+        let mark = fraction(Hit { x: 50, w: 200 }, 185, app.songs[n].duration)
+        mark_comment(mut app, n, mark)
+        assert app.social.draft.time == 67500 && app.social.draft.text == "hello"
+        assert app.social.editor && app.prefs.position == current_pos && app.social.op == 0
+        app.detail.commentable = false
+        mark_comment(mut app, n, 0)
+        assert app.social.draft.time == 67500
+    }
+}
+
+test "comment reactions stay with their track and require a matching receipt" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        app.page = .Detail(index_of(app, 87) ?? 0)
+        app.web_key = app.profile
+        app.detail.artist_id = 46
+        app.detail.comments = [Comment { id: 413, owner: 56, handle: "other", name: "Listener", body: "Hello", avatar: "", age: "", at: .None }]
+        assert reaction_batch(app).len() == 1
+        app.sync.identity_ok = true
+        app.sync.op = REACTIONS
+        app.sync.target = 88
+        let data = std.bytes.of_str(r#"{"collection":[{"id":"413","track_id":"87","likes_count":2,"liked":false,"creator_liked":true}]}"#)
+        assert !accept_session(mut app, REACTIONS, data)
+        assert app.detail.comments[0].likes == 0
+        app.sync.target = 87
+        app.home.ids_complete = true
+        app.home.likes_total = 3
+        assert accept_session(mut app, 20, std.bytes.of_str(r#"{"id":13,"permalink":"artist","likes_count":2}"#))
+        assert app.home.likes_total == 3
+        assert accept_session(mut app, REACTIONS, data)
+        assert app.detail.comments[0].likes == 2 && app.detail.comments[0].artist_liked
+        assert reaction_batch(app).is_empty()
+        app.sync.op = 0
+        app.social.op = HEART_COMMENT
+        app.social.comment = 413
+        change_complete(mut app, 200, 414)
+        assert !app.detail.comments[0].liked && app.detail.comments[0].likes == 2
+        app.social.op = HEART_COMMENT
+        app.social.comment = 413
+        change_complete(mut app, 200, 413)
+        assert app.detail.comments[0].liked && app.detail.comments[0].likes == 3
+        app.social.op = UNHEART_COMMENT
+        app.social.comment = 413
+        change_complete(mut app, 200, 413)
+        assert !app.detail.comments[0].liked && app.detail.comments[0].likes == 2
+        assert app.detail.comments[0].artist_liked
+        app.social.op = COMMENT
+        app.social.sent = Draft { track: 87, text: "My comment", time: 200 }
+        change_complete(mut app, 201, 414)
+        assert app.detail.comments.len() == 2
+        app.social.op = REMOVE_COMMENT
+        app.social.comment = 414
+        change_complete(mut app, 403, 0)
+        assert app.detail.comments.len() == 2
+        app.social.op = REMOVE_COMMENT
+        app.social.comment = 414
+        change_complete(mut app, 204, 414)
+        assert app.detail.comments.len() == 1 && app.detail.comments[0].id == 413
+        assert app.home.stats[0].comments == 1
+    }
+}
+
+test "oldest requests replace on success, keep the draft and join replies at the same time" {
+    provide { std.sys.MemFs, Desktop } {
+        let app = fake_account()?
+        app.social.draft = Draft { track: 87, text: "Still here", time: 9000 }
+        app.prefs.position = 13250
+        let rows = std.bytes.of_str(r#"{"collection":[{"id":314,"body":"a","track_id":87,"timestamp":4120,"user":{"id":7,"username":"A"}},{"id":315,"body":"b","track_id":87,"timestamp":9900,"user":{"id":8,"username":"B"}}],"next_href":"https://api-v2.soundcloud.com/tracks/87/comments?offset=2"}"#)
+        assert discussion_page(mut app, rows, 100000)
+        app.detail.requested_oldest = true
+        assert !discussion_page(mut app, std.bytes.of_str("{"), 100000)
+        assert !app.detail.oldest && app.detail.comments.len() == 2
+        assert discussion_page(mut app, rows, 100000)
+        assert app.detail.oldest && app.detail.next == "&offset=2"
+        app.detail.append = true
+        assert discussion_page(mut app, rows, 100000)
+        assert app.detail.comments.len() == 2 && app.detail.next.is_empty()
+        let sent = Comment { id: 53, name: "Me", avatar: "", age: "", at: .Some(4120), body: "@A reply" }
+        insert_receipt(mut app.detail, move sent)
+        assert same_thread(1, app.detail.comments) && app.detail.comments[1].id == 53
+        assert !same_thread(2, app.detail.comments) && app.detail.comments[2].id == 315
+        assert app.social.draft.text == "Still here" && app.prefs.position == 13250
+    }
+}
+
+test "personalized mix URNs, playlist hearts and reposts remain separate" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        app.web_key = app.profile
+        app.sync.identity_ok = true
+        app.sync.op = 20
+        let list = std.bytes.of_str(r#"{"collection":["soundcloud:system-playlists:weekly:13","../me","soundcloud:system-playlists:weekly:13"]}"#)
+        assert accept_session(mut app, MIX_LIKES, list)
+        assert app.home.liked_mixes.len() == 1
+        assert accept_session(mut app, SET_REPOSTS, std.bytes.of_str(r#"{"collection":[93]}"#))
+        assert app.home.reposted_sets.contains(93)
+        let item = std.bytes.of_str(r#"{"kind":"system-playlist","urn":"soundcloud:system-playlists:weekly:13","short_title":"Weekly","permalink_url":"https://soundcloud.com/discover/sets/weekly::listener"}"#)
+        let .Some(card) = web_card(std.json.Cursor.new(item), "daily")? else { assert false; return }
+        assert can_save_set(card) && saved_set(app.home, card)
+        assert !system_link("soundcloud:system-playlists:weekly:13?bad")
+        app.home.liked_sets = [13]
+        app.social.target = 13
+        app.social.system = card.system.clone()
+        app.social.op = UNLIKE_SET
+        change_complete(mut app, 403, 0)
+        assert saved_set(app.home, card) && app.social.system.is_empty()
+        app.social.system = card.system.clone()
+        app.social.op = UNLIKE_SET
+        change_complete(mut app, 200, 0)
+        assert !saved_set(app.home, card) && app.home.liked_sets.contains(13)
+        app.social.target = 93
+        app.social.op = UNREPOST_SET
+        change_complete(mut app, 204, 0)
+        assert app.home.reposted_sets.is_empty()
+    }
+}

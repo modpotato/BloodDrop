@@ -1,0 +1,70 @@
+namespace blooddrop
+
+priv const AUDIENCE: u64 = 23
+
+priv fn request_listeners(mut app: App, tab: u64, more: bool) needs { Desktop } {
+    if app.offline || app.client.is_empty() || tab > 1 || !app.detail.details || app.jobs[AUDIENCE] != 0 { return }
+    let listing = app.detail.listeners[tab]
+    if more && listing.next.is_empty() { return }
+    if !more && (listing.loaded || listing.failed) { return }
+    let route = if tab == 1 { "reposters" } else { "likers" }
+    let cursor = if more { listing.next.clone() } else { "" }
+    let url = "https://api-v2.soundcloud.com/tracks/${app.detail.id}/$route?limit=40&linked_partitioning=1$cursor&client_id=${app.client}"
+    app.browse.route[AUDIENCE] = Route { key: app.detail.id, tab }
+    read_public(mut app, AUDIENCE, url)
+    if app.jobs[AUDIENCE] == 0 { app.detail.listeners[tab].failed = true }
+}
+
+priv fn listener_strip(mut c: Canvas, app: App, n: u64, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let people = app.detail.listeners[0].people
+    if people.is_empty() { return 0 }
+    title_line(mut c, x, y, w, "Liked by", I_HEART, .Go(.Audience(n, 0)))
+    let size = std.num.min(42, (w - 24) / 5)
+    let max = std.num.min(people.len(), std.num.max(1, w / (size + 4)).to_u64())
+    for i in 0..max {
+        let p = people[i]
+        let left = x + i.to_i32() * (size + 6)
+        let hot = hit(mut c, left, y + 46, size, size, .Person(p))
+        portrait(left, y + 46, size, app.browse.people[p].avatar)
+        if hot { Desktop.ring(left + size / 2, y + 46 + size / 2, size, 2, RED) }
+    }
+    size + 63
+}
+
+priv fn audience_page(mut c: Canvas, app: App, n: u64, tab: u64, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let t = app.songs[n]
+    let hot = hit(mut c, x, y, w, 86, .Go(.Detail(n)))
+    cover(t, x, y + 4, 76, 7)
+    text(x + 98, y + 7, w - 166, 37, 23, 2, if hot { RED } else { WHITE }, t.title)
+    text(x + 98, y + 46, w - 166, 25, 15, 0, MUTED, t.artist)
+    Desktop.glyph(x + w - 24, y + 44, 22, I_ARROW_UP_RIGHT, if hot { RED } else { SOFT })
+    let top = y + 104
+    Desktop.box(x, top + 40, w, 1, 0, EDGE)
+    tab_button(mut c, x, top, 74, "Likes", tab == 0, .Go(.Audience(n, 0)))
+    tab_button(mut c, x + 90, top, 82, "Reposts", tab == 1, .Go(.Audience(n, 1)))
+    tab_button(mut c, x + 188, top, 121, "Related tracks", tab == 2, .Go(.Audience(n, 2)))
+    top += 59
+    if app.offline {
+        return top - y + content_message(mut c, x, top, w, I_CLOUD_OFF, "You’re offline", "Go online to explore this track.", "Go online", .Offline)
+    }
+    if tab == 2 && !app.detail.related.is_empty() {
+        let list = app.detail.related
+        collection_controls(mut c, app, list, x, top, w, false)
+        top += 53
+        top += track_rows(mut c, app, list, x, top, w)
+        return top - y + 16
+    }
+    let list = app.detail.listeners[std.num.min(tab, 1)]
+    let loading = app.jobs[SONG_PAGE] > 0 || (if tab == 2 { app.jobs[RELATED] > 0 } else { app.jobs[AUDIENCE] > 0 })
+    if tab != 2 && !list.people.is_empty() {
+        top += user_list(mut c, app, list.people, x, top, w)
+        top += more_button(mut c, x, top, w, list, loading)
+    } else if loading { skeleton(x, top, w, 6); top += 420 }
+    else if !app.detail.details || (tab != 2 && list.failed) {
+        top += content_message(mut c, x, top, w, I_CLOUD_OFF, "Couldn’t load this list", "Check your connection and try again.", "Retry", .RetryDetail)
+    } else {
+        let label = if tab == 0 { "No likes yet" } else if tab == 1 { "No reposts yet" } else { "No related tracks yet" }
+        top += content_message(mut c, x, top, w, I_AUDIO_LINES, label, "Return to the track to join the conversation.", "View track", .Go(.Detail(n)))
+    }
+    top - y + 14
+}

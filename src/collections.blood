@@ -1,0 +1,245 @@
+namespace blooddrop
+
+priv fn library_strip(mut c: Canvas, page: Page, x: i32, y: i32, w: i32) needs { Desktop } {
+    let left = x
+    Desktop.box(x, y + 40, w, 1, 0, EDGE)
+    let tabs = [Page.Library, Page.Likes, Page.Playlists, Page.Albums, Page.Stations, Page.Following, Page.History]
+    let titles = ["Tracks", "Likes", "Playlists", "Albums", "Stations", "Following", "History"]
+    let space: i32 = 0
+    for name in titles { space += width_of(name, 14, 1) + 4 }
+    let dense = space + 60 > w
+    let gap = std.num.clamp((w - space) / 6, 10, 27)
+    let icons = [I_AUDIO_LINES, I_HEART, I_LIST_MUSIC, I_ALBUM, I_RADIO, I_USERS, I_HISTORY]
+    for i in 0..tabs.len() {
+        let d = width_of(titles[i], 14, 1) + 4
+        let item = page == tabs[i]
+        if dense {
+            let cell = (w - 105) / 6
+            let active = if item { 105 } else { cell }
+            let hot = hit(mut c, left, y, active, 41, .Go(tabs[i]))
+            if item {
+                center(left, y, active, 38, 14, 1, WHITE, titles[i])
+                Desktop.box(left + 5, y + 38, active - 10, 3, 1, RED)
+            } else { Desktop.glyph(left + cell / 2, y + 20, 18, icons[i], if hot { WHITE } else { MUTED }) }
+            left += active
+        } else {
+            tab_button(mut c, left, y, d, titles[i], item, .Go(tabs[i]))
+            left += d + gap
+        }
+    }
+}
+
+priv fn track_total(list: Vec<u64>, app: App) -> str {
+    let ms: u64 = 0
+    for n in list { ms += std.num.min(604800000, app.songs[n].duration) }
+    let count = list.len()
+    let total = if count == 1 { "1 track" } else { "$count tracks" }
+    let mins = ms / 60000
+    if mins < 1 { return move total }
+    if mins < 60 { return "$total   ·   $mins min" }
+    "$total   ·   ${mins / 60} hr ${mins % 60} min"
+}
+
+priv fn filter_field(mut c: Canvas, app: App, x: i32, y: i32, w: i32) needs { Desktop } {
+    let filter = app.browse.filter
+    let focus = app.browse.filtering
+    let over = hit(mut c, x, y, w, 34, .Filter)
+    Desktop.box(x, y, w, 34, 8, if focus { RED } else if over { MUTED } else { BORDER })
+    Desktop.box(x + 1, y + 1, w - 2, 32, 7, PANEL)
+    Desktop.glyph(x + 17, y + 17, 15, I_SEARCH, if focus { WHITE } else { MUTED })
+    if filter.text.is_empty() {
+        text(x + 33, y, w - 40, 34, 13, 0, MUTED, if app.page is .Share(_) { "Name or @handle" } else if w < 188 { "Filter tracks" } else { "Filter by title or artist" })
+    } else { icon(mut c, x + w - 17, y + 17, I_X, 15, MUTED, .ClearFilter) }
+    if focus { paint_field(x + 31, y + 1, w - 63, 32, 13, filter.text, filter.caret, filter.select_all) }
+    else if !filter.text.is_empty() { text(x + 31, y, w - 63, 34, 13, 1, WHITE, filter.text) }
+}
+
+priv fn collection_controls(mut c: Canvas, app: App, list: Vec<u64>, x: i32, y: i32, w: i32, sort: bool) needs { Desktop } {
+    let left = x
+    let selected = app.page
+    if first_playable(app, list).is_some() {
+        fill_button(mut c, left, y, 106, I_PLAY, "Play all", .PlayAll(selected, false))
+        muted_button(mut c, left + 115, y, 111, I_SHUFFLE, "Shuffle", .PlayAll(selected, true))
+        left += 244
+    }
+    let end = x + w
+    if sort {
+        let labels = ["Default", "Title", "Artist", "Duration"]
+        let over = hit(mut c, end - 177, y, 105, 34, .Order)
+        Desktop.glyph(end - 164, y + 17, 16, I_LIST_ORDERED, if over { WHITE } else { SOFT })
+        text(end - 149, y, 75, 34, 13, 1, if over { WHITE } else { SOFT }, labels[app.browse.order])
+        end -= 183
+    } else { end -= 85 }
+    if end - left >= 86 { text(left, y, end - left - 2, 34, 13, 0, MUTED, track_total(list, app)) }
+    let px = x + w - 69
+    Desktop.box(px, y, 69, 34, 8, SURFACE)
+    for i in 0..2i32 {
+        let active = app.browse.grid == (i == 1)
+        let dx = px + 3 + i * 32
+        let over = !active && hit(mut c, dx, y + 3, 31, 28, .Grid)
+        if active || over { Desktop.box(dx, y + 3, 31, 28, 6, if active { HOVER } else { PANEL }) }
+        Desktop.glyph(dx + 15, y + 17, 16, if i == 0 { I_LIST } else { I_GRID }, if active { WHITE } else { MUTED })
+    }
+}
+
+priv fn track_rows(mut c: Canvas, app: App, list: Vec<u64>, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    if app.browse.grid && app.page != .Queue {
+        let items: Vec<Tile> = []
+        for n in list { items.push(.Song(n)) }
+        return tile_grid(mut c, app, items, x, y + 7, w) + 7
+    }
+    Desktop.box(x, y, w, 1, 0, EDGE)
+    for i in 0..list.len() {
+        let top = y + 4 + i.to_i32() * 66
+        if top >= c.bottom { break }
+        if top + 64 > c.clip_top { row(mut c, app, x, top, w, list[i]) }
+    }
+    list.len().to_i32() * 66 + 6
+}
+
+priv fn playlist_page(mut c: Canvas, app: App, k: u64, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let card = app.home.cards[k]
+    let list = rows(app, .Discover(k))
+    let h = std.num.clamp(w / 5 + 17, 214, 260)
+    let top = y + 7
+    let waiting = set_loading(app, k)
+    let owner: Option<u64> = if app.browse.set == k { app.browse.set_user } else { .None }
+    if top + h > c.clip_top {
+        let d = h - 38
+        let art = card_image(app, card)
+        if !art.contains("?") { art = art.replace("-t200x200.", "-t500x500.") }
+        wash(x, top, w, h, 15, art)
+        if art.is_empty() || !image(x + w - d - 19, top + 19, d, d, 10, -1, art) {
+            card_art(app, card, x + w - d - 19, top + 19, d, 10)
+        }
+        let mid = top + h / 2
+        let left = x + 25
+        let width = w - d - 66
+        let kind = if card.album { "ALBUM" } else if card.group == "stations" { "STATION" } else { "PLAYLIST" }
+        let date = if app.browse.set == k { time_ago(app.browse.set_date) } else { "" }
+        text(left, mid - 86, width, 23, 12, 2, 0xf2e2eb, if date.is_empty() { kind } else { "$kind     ·     $date" })
+        text(left, mid - 60, width, 44, if width >= 610 { 29 } else { 24 }, 2, 0xffffff, card.title)
+        let artist = if owner is .Some(p) { app.browse.people[p].name.clone() } else { card_caption(app, card) }
+        let count = std.num.max(card.total, card.ids.len())
+        let total = if count == 1 { "1 track" } else if count == 0 && waiting { "Loading tracks…" } else { "$count tracks" }
+        let hover = if owner is .Some(p) { hit(mut c, left, mid - 9, width, 26, .Person(p)) } else { false }
+        if owner is .Some(p) { portrait(left, mid - 10, 27, app.browse.people[p].avatar) }
+        let inset = if owner.is_some() { 36 } else { 0 }
+        text(left + inset, mid - 9, width - inset, 26, 14, 1, if hover { 0xffffff } else { 0xeadfe9 }, if artist.is_empty() { total } else { "$artist   ·   $total" })
+        let pos = left
+        if app.browse.play_set.is_some() {
+            muted_button(mut c, pos, mid + 43, 153, I_X, "Cancel playback", .CancelSet)
+            pos += 163
+        } else if waiting || first_playable(app, list).is_some() {
+            fill_button(mut c, pos, mid + 43, 103, I_PLAY, "Play all", .PlayAll(app.page, false))
+            pos += 113
+            if width >= 391 {
+                muted_button(mut c, pos, mid + 43, 106, I_SHUFFLE, "Shuffle", .PlayAll(app.page, true))
+                pos += 116
+            }
+        }
+        muted_button(mut c, pos, mid + 43, 112, I_LINK, "Copy link", .CopySet(k))
+        if can_save_set(card) && !app.api && !app.offline && pos + 155 < left + width {
+            let liked = saved_set(app.home, card)
+            let saving = (app.social.op == LIKE_SET || app.social.op == UNLIKE_SET) &&
+                (if card.system.is_empty() { app.social.target == card.source } else { app.social.system == card.system })
+            tiny_action(mut c, pos + 122, mid + 45, 35, if saving { I_REFRESH_CW } else { I_HEART }, "", liked,
+                if saving { .None } else { .SaveSet(k) })
+            if card.source > 0 && card.system.is_empty() && card.creator != app.home.handle && pos + 202 < left + width {
+                let reposting = (app.social.op == REPOST_SET || app.social.op == UNREPOST_SET) && app.social.target == card.source
+                tiny_action(mut c, pos + 164, mid + 45, 35, if reposting { I_REFRESH_CW } else { I_REPOST }, "",
+                    app.home.reposted_sets.contains(card.source), if reposting { .None } else { .RepostSet(k) })
+            }
+        }
+    }
+    top += h + 18
+    let rail = if w >= 854 && (owner.is_some() || !app.browse.set_blurb.is_empty()) { std.num.clamp(w / 4, 251, 304) } else { 0 }
+    let width = if rail > 0 { w - rail - 38 } else { w }
+    let bottom = top
+    if rail > 0 {
+        let left = x + w - rail
+        if owner is .Some(p) {
+            let a = app.browse.people[p]
+            title_line(mut c, left, bottom, rail, "Created by", I_USER, .None)
+            bottom += 46
+            let over = hit(mut c, left, bottom, rail, 56, .Person(p))
+            portrait(left, bottom, 51, a.avatar)
+            text(left + 62, bottom + 1, rail - 65, 24, 15, 1, if over { RED } else { WHITE }, a.name)
+            text(left + 62, bottom + 26, rail - 65, 20, 12, 0, MUTED, "${compact(a.followers)} followers")
+            artist_button(mut c, app, p, left, bottom + 66, 120)
+            bottom += 122
+        }
+        if !app.browse.set_blurb.is_empty() {
+            title_line(mut c, left, bottom, rail, "About", I_LIST, .None)
+            bottom += 48
+            bottom += std.num.min(900, Desktop.paragraph(left, bottom, rail, 900, SOFT, std.sys.utf8_to_utf16_nul(app.browse.set_blurb)))
+        }
+    }
+    if !list.is_empty() {
+        Desktop.glyph(x + 9, top + 16, 16, I_LIST_MUSIC, SOFT)
+        text(x + 25, top, width - 275, 31, 14, 1, WHITE, "Tracks")
+        right(x + width - 235, top, 234, 31, 13, MUTED, if waiting { "Loading tracks…" } else { track_total(list, app) })
+        top += 38
+        top += track_rows(mut c, app, list, x, top, width)
+    }
+    if waiting && !app.offline && list.is_empty() { skeleton(x, top, width, 4); top += 270 }
+    else if app.browse.set_failed && !app.offline {
+        top += content_message(mut c, x, top, width, I_CLOUD_OFF, "Couldn’t load all tracks", "Some tracks may be unavailable.", "Try again", .RetryBrowse)
+    } else if list.is_empty() {
+        top += content_message(mut c, x, top, width, I_ALBUM, if app.offline { "You’re offline" } else { "No public tracks" },
+            if app.offline { "Connect to load the rest of this playlist." } else { "There’s nothing to play here yet." }, if app.offline { "Go online" } else { "Explore music" }, if app.offline { .Offline } else { .Go(.Home) })
+    }
+    std.num.max(top, bottom) - y + 14
+}
+
+priv fn library_sets(mut c: Canvas, app: App, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let albums = app.page == .Albums
+    library_strip(mut c, app.page, x, y, w)
+    let top = y + 67
+    let selected: Vec<u64> = []
+    let suggested: Vec<u64> = []
+    let links: Set<str> = Set.new()
+    for i in 0..app.home.cards.len() {
+        let set = app.home.cards[i]
+        if !set.url.contains("/sets/") || set.group == "catalog" || set.album != albums { continue }
+        if !links.insert(set.url.clone()) { continue }
+        if set.group == "own" || saved_set(app.home, set) { selected.push(i) }
+        else if set.group != "trending" && set.group != "stations" { suggested.push(i) }
+    }
+    text(x, top, w, 37, 25, 2, WHITE, if albums { "Albums" } else { "Playlists" })
+    top += 57
+    let own = if albums { 0 } else { private_playlists(mut c, app, x, top, w) }
+    top += own
+    if !selected.is_empty() {
+        if own > 0 { title_line(mut c, x, top, w, "Public and liked playlists", I_ALBUM, .None); top += 48 }
+        top += set_grid(mut c, app, selected, x, top, w)
+    }
+    else if app.sync.op > 0 && own == 0 { skeleton(x, top, w, 3); top += 223 }
+    else if own == 0 {
+        let signed = app.web_user > 0
+        let label = if signed { "Search SoundCloud" } else { "Sign in" }
+        let message = if !signed { "Sign in to see your library" } else if albums { "No saved albums" } else { "No saved playlists" }
+        Desktop.box(x, top, w, 76, 10, SURFACE)
+        Desktop.glyph(x + 33, top + 38, 26, if albums { I_DISC_3 } else { I_ALBUM }, RED)
+        text(x + 63, top, w - 265, 76, 16, 1, WHITE, message)
+        muted_button(mut c, x + w - 198, top + 21, 180, if signed { I_SEARCH } else { I_USER }, label, if signed { .Search } else { .Go(.Accounts) })
+        top += 108
+    }
+    if app.web_user != 0 && !app.offline && !app.api {
+        let topics: Vec<i32> = if albums { [24, 34] } else { [24, 25] }
+        let start = x
+        for topic in topics {
+            if app.sync.cursors[topic.to_u64()].is_empty() { continue }
+            muted_button(mut c, start, top + 6, 225, I_CHEVRON_DOWN, if topic == 24 { "More saved releases" } else { "More of your releases" },
+                if app.sync.op != 0 { .None } else { .Read(topic, true) })
+            start += 237
+        }
+        if start > x { top += 68 }
+    }
+    if !suggested.is_empty() {
+        text(x, top, w, 29, 19, 1, WHITE, if albums { "Albums for you" } else { "Discover playlists" })
+        top += 47
+        top += set_grid(mut c, app, suggested, x, top, w)
+    } else { top += shelf(mut c, app, 4, x, top, w) }
+    top - y + 13
+}

@@ -1,0 +1,172 @@
+namespace blooddrop
+
+// The owner endpoint can include private uploads. Keep them in the selected
+// profile's in-memory list, without a permalink or a public catalog route.
+priv fn private_song(app: App, n: u64) -> bool {
+    n < app.songs.len() && app.songs[n].private_upload && app.profile > 0 && app.web_user > 0 &&
+        app.songs[n].uploader == app.web_user && !app.api
+}
+
+priv fn can_play_upload(app: App, n: u64) -> bool {
+    private_song(app, n) && app.songs[n].owner_stream && !app.reconnect && !app.offline
+}
+
+// Keep the in-session player useful without putting private track IDs in
+// the next launch's queue or moving the cursor on a remaining public song.
+priv fn omit_private_queue(app: App, mut session: Session) {
+    if session.queue.is_empty() { return }
+    let hidden: Set<u64> = Set.new()
+    for song in app.songs { if song.private_upload { let _ = hidden.insert(song.id) } }
+    if hidden.is_empty() { return }
+    let keep: Vec<u64> = []
+    let cursor: u64 = 0
+    for i in 0..session.queue.len() {
+        let id = session.queue[i]
+        if hidden.contains(id) {
+            if i == session.cursor { session.position = 0 }
+            continue
+        }
+        if i <= session.cursor { cursor = keep.len() }
+        keep.push(id)
+    }
+    session.queue = move keep
+    session.cursor = cursor
+}
+
+priv fn owned_song(item: std.json.Cursor, owner: u64, artist: str) -> Option<Track> {
+    let id = resource_id(item, "tracks")
+    let .Ok(user) = try item.field("user") else { return .None }
+    if owner == 0 || id == 0 || id >= LOCAL_BASE || !matches_resource(item, "tracks", id) ||
+        !matches_resource(user, "users", owner) || resource_id(user, "users") != owner ||
+        (item.u64_or("user_id", owner) ?? 0) != owner { return .None }
+    let access = item.str_or("sharing", "") ?? ""
+    if access == "public" { return remote_track(item, false) ?? .None }
+    if access != "private" { return .None }
+    let title = (item.str_or("title", "") ?? "").trim()
+    if title.is_empty() { return .None }
+    let wave = item.str_or("waveform_url", "") ?? ""
+    let stats = Stats { id, plays: item.u64_or("playback_count", 0) ?? 0,
+        comments: item.u64_or("comment_count", 0) ?? 0, likes: item.u64_or("likes_count", 0) ?? 0,
+        reposts: item.u64_or("reposts_count", 0) ?? 0 }
+    .Some(Track { id, uploader: owner, title: move title, artist: artist.clone(), transient: true,
+        private_upload: true, owner_stream: item.bool_or("streamable", false) ?? false,
+        private_note: (item.str_or("description", "") ?? "").trim(),
+        duration: item.u64_or("duration", 0) ?? 0, commentable: item.bool_or("commentable", false) ?? false,
+        genre: item.str_or("genre", "") ?? "", created: item.str_or("created_at", "") ?? "",
+        stats: .Some(stats), wave_url: if wave_link(wave) { wave.clone() } else { "" } })
+}
+
+priv fn receive_uploads(mut app: App, root: std.json.Cursor, more: bool) -> bool {
+    if app.sync.target != app.web_user || app.sync.op != MY_UPLOADS || !app.sync.identity_ok { return false }
+    let .Ok(items) = try root.field("collection") else { return false }
+    let artist = "@${app.home.handle}"
+    let pending: Vec<Track> = []
+    for _ in 0..50i32 {
+        let .Ok(row) = try items.next_elem() else { return false }
+        let .Some(item) = row else { break }
+        if owned_song(item, app.web_user, artist) is .Some(t) { pending.push(move t) }
+    }
+    if !more { app.sync.uploads.clear() }
+    for t in move pending {
+        let n = index_of(app, t.id) ?? app.songs.len()
+        if t.private_upload || (n < app.songs.len() && app.songs[n].private_upload) {
+            t.liked = !t.private_upload && app.home.liked_ids.contains(t.id)
+            if n == app.songs.len() { app.songs.push(move t) }
+            else {
+                if app.detail.id == t.id { app.detail = TrackPage {} }
+                app.songs[n] = move t
+            }
+        } else { let _ = catalog_song(mut app, move t) }
+        if !app.sync.uploads.contains(n) { app.sync.uploads.push(n) }
+    }
+    true
+}
+
+priv fn open_private_upload(mut app: App, n: u64) needs { Desktop } {
+    let t = app.songs[n]
+    app.detail = TrackPage { id: t.id, artist: app.home.handle.clone(), artist_id: app.web_user,
+        details: true, commentable: t.commentable, repostable: false,
+        description: t.private_note.clone(), age: time_ago(t.created), genre: t.genre.clone(),
+        peaks: t.waveform.clone() }
+    app.sync.loaded[43] = false
+    app.sync.failed[43] = false
+    app.sync.cursors[43] = ""
+    if app.detail.peaks.is_empty() && wave_link(app.songs[n].wave_url) {
+        let link = app.songs[n].wave_url.clone()
+        read_public(mut app, WAVEFORM, link)
+    }
+}
+
+priv fn receive_private_comments(mut app: App, data: [u8]) needs { Desktop } {
+    if app.sync.op != PRIVATE_DISCUSSION || !app.sync.identity_ok || app.web_key != app.profile ||
+        app.sync.target == 0 || app.sync.target != app.detail.id { return }
+    let .Some(n) = index_of(app, app.detail.id) else { return }
+    if !private_song(app, n) || (try std.json.Cursor.new(data).field("collection")).is_err() { return }
+    let length = app.songs[n].duration
+    if !discussion_page(mut app, data, length) { return }
+    let cursor = std.json.Cursor.new(data).str_or("cursor", "") ?? ""
+    let next = continuation("https://api-v2.soundcloud.com/data?$cursor")
+    if (app.sync.more && next == app.sync.cursors[43]) || app.detail.comments.is_empty() { next = "" }
+    app.detail.next = next.clone()
+    app.sync.cursors[43] = move next
+    app.sync.loaded[43] = true
+    app.sync.failed[43] = false
+    app.sync.received = true
+    if app.detail.next.is_empty() {
+        if app.songs[n].stats is .Some(previous) {
+            let updated = previous
+            updated.comments = app.detail.comments.len()
+            app.songs[n].stats = .Some(updated)
+        }
+    }
+}
+
+priv fn upload_list(mut c: Canvas, app: App, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let busy = app.sync.op == MY_UPLOADS
+    let failed = app.sync.failed[42]
+    let top = y
+    text(x, top, w - 48, 33, 19, 1, WHITE, "Your uploads")
+    icon(mut c, x + w - 16, top + 16, I_REFRESH_CW, 16, if busy { RED } else { SOFT },
+        if busy { .None } else { .Read(MY_UPLOADS, false) })
+    Desktop.box(x, top + 39, w, 1, 0, EDGE)
+    top += 46
+    if app.reconnect {
+        return top - y + content_message(mut c, x, top, w, I_LOCK, "Reconnect to see your uploads",
+            "Private tracks need an active SoundCloud session.", "Reconnect", .Web(9))
+    }
+    if failed {
+        text(x, top, w - 132, 38, 14, 0, MUTED, "Couldn’t refresh your uploads.")
+        muted_button(mut c, x + w - 115, top, 115, I_REFRESH_CW, "Retry", .Read(MY_UPLOADS, false))
+        top += 52
+    }
+    if app.sync.uploads.is_empty() && !failed {
+        text(x, top + 7, w, 26, 14, 0, MUTED, if busy || !app.sync.loaded[42] { "Loading uploads…" } else { "No uploads yet" })
+        top += 48
+    }
+    for n in app.sync.uploads {
+        if top > c.bottom { top += 70; continue }
+        if top > -44 {
+            let t = app.songs[n]
+            let hot = hit(mut c, x, top, w, 66, .Go(.Detail(n)))
+            if hot { Desktop.box(x, top, w, 66, 9, HOVER) }
+            cover(t, x + 7, top + 7, 52, 8)
+            let span = w - if w > 600 { 325 } else { 119 }
+            text(x + 75, top + 7, span, 27, 15, 1, if hot { RED } else { WHITE }, t.title)
+            let status = if t.private_upload { "Private" } else { "Public" }
+            let age = time_ago(t.created)
+            Desktop.glyph(x + 82, top + 46, 13, if t.private_upload { I_LOCK } else { I_CLOUD }, MUTED)
+            text(x + 95, top + 34, span - 20, 24, 13, 0, MUTED, "$status   ·   ${time_label(t.duration)}   ·   $age")
+            if w > 600 {
+                if song_stats(app, n) is .Some(stats) { track_metrics(mut c, x + w - 246, top + 21, 205, stats, .Go(.Detail(n))) }
+            }
+            Desktop.glyph(x + w - 16, top + 33, 16, I_CHEVRON_RIGHT, if hot { RED } else { MUTED })
+        }
+        top += 70
+    }
+    if !app.sync.cursors[42].is_empty() {
+        muted_button(mut c, x + (w - 174) / 2, top + 4, 174, I_CHEVRON_DOWN,
+            if busy { "Loading…" } else { "More uploads" }, if busy { .None } else { .Read(MY_UPLOADS, true) })
+        top += 50
+    }
+    top + 15 - y
+}

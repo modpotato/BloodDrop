@@ -1,0 +1,244 @@
+namespace blooddrop
+
+// Private titles and membership stay in the active account's memory.
+// The picker is a view of owned sets, never the source of a replacement list.
+priv struct OwnPlaylist {
+    id: u64
+    title: str
+    total: u64 = 0
+    hidden: bool = true
+    art: str = ""
+    tracks: Vec<u64> = []
+}
+
+priv struct Picker {
+    draft: Draft = Draft {}
+    hidden: bool = true
+    input: bool = false
+    destination: u64 = 0
+    pending: str = ""
+    visibility: bool = true
+}
+
+priv fn remember_playlist(mut app: App, obj: std.json.Cursor) {
+    let id = resource_id(obj, "playlists")
+    let owner = if (try obj.field("user")) is .Ok(row) { resource_id(row, "users") } else { 0 }
+    if id == 0 || id >= LOCAL_BASE || owner != app.web_user || owner == 0 || (obj.bool_or("is_album", false) ?? false) { return }
+    let title = (obj.str_or("title", "") ?? "").trim()
+    if title.is_empty() { return }
+    let item = OwnPlaylist { id, title: move title, total: obj.u64_or("track_count", 0) ?? 0,
+        hidden: (obj.str_or("sharing", "") ?? "") != "public", art: artwork(obj) }
+    if (try obj.field("tracks")) is .Ok(rows) {
+        let tracks = rows.field("collection") ?? rows
+        while item.tracks.len() < 1000 {
+            let .Some(t) = tracks.next_elem() ?? .None else { break }
+            let tid = resource_id(t, "tracks")
+            if tid != 0 { item.tracks.push(tid) }
+        }
+    }
+    for i in 0..app.sync.owned.len() {
+        if app.sync.owned[i].id == id { app.sync.owned[i] = move item; return }
+    }
+    app.sync.owned.push(move item)
+}
+
+priv fn pick_set(mut app: App, n: u64) {
+    if n >= app.songs.len() || !can_stream(app.songs[n]) || account_required(mut app) { return }
+    if app.api { app.error = "Use web sign-in to manage SoundCloud playlists."; return }
+    if app.picker.draft.track != app.songs[n].id { app.picker = Picker { draft: Draft { track: app.songs[n].id } } }
+    go(mut app, .PickSet(n))
+}
+
+priv fn submit_set(mut app: App, playlist: u64) needs { Desktop } {
+    let .PickSet(n) = app.page else { return }
+    if app.social.op != 0 || !can_stream(app.songs[n]) { return }
+    let title = app.picker.draft.text.trim()
+    if playlist == 0 {
+        if title.is_empty() || text_count(title) > 100 { app.error = "Use a playlist title between 1 and 100 characters."; return }
+    } else {
+        let target = for item in app.sync.owned {
+            if item.id == playlist {
+                if item.tracks.contains(app.songs[n].id) { notify(mut app, "Already in this playlist"); return }
+                break true
+            }
+        } else { false }
+        if !target { app.error = "Refresh your playlists and try again."; return }
+    }
+    app.picker.destination = playlist
+    let op = if playlist == 0 { CREATE_SET } else { APPEND_SET }
+    let id = app.songs[n].id
+    if submit_change(mut app, op, id) {
+        app.picker.pending = move title
+        app.picker.visibility = app.picker.hidden
+        app.picker.input = false
+    }
+}
+
+priv fn finish_playlist_change(mut app: App, op: i32, track: u64, playlist: u64, already: bool) {
+    if op == APPEND_SET && app.picker.destination != playlist { app.error = change_error(598); return }
+    if op == CREATE_SET {
+        let title = std.mem.take(mut app.picker.pending)
+        let item = OwnPlaylist { id: playlist, title: move title, total: 1, tracks: [track], hidden: app.picker.visibility }
+        app.sync.owned.push(move item)
+        app.picker = Picker { draft: Draft { track } }
+    } else {
+        for i in 0..app.sync.owned.len() {
+            if app.sync.owned[i].id == playlist && !app.sync.owned[i].tracks.contains(track) {
+                app.sync.owned[i].tracks.push(track)
+                if !already { app.sync.owned[i].total += 1 }
+            }
+        }
+        for i in 0..app.home.cards.len() {
+            if app.home.cards[i].source == playlist && app.home.cards[i].url.contains("/sets/") && !app.home.cards[i].ids.contains(track) {
+                app.home.cards[i].ids.push(track)
+                if !already { app.home.cards[i].total += 1 }
+            }
+        }
+    }
+    if app.sync.playlist == playlist { app.sync.loaded[37] = false }
+    app.sync.loaded[25] = false
+    app.sync.failed[25] = false
+    app.browse.set = std.u64.MAX
+    if app.page is .PickSet(n) {
+        if app.songs[n].id == track { back_page(mut app) }
+    }
+    notify(mut app, if already { "Already in this playlist" } else if op == CREATE_SET { "Playlist created on SoundCloud" } else { "Added to playlist" })
+}
+
+priv fn picker_page(mut c: Canvas, app: App, n: u64, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let song = app.songs[n]
+    let posting = app.social.op == CREATE_SET || app.social.op == APPEND_SET
+    let top = y + 6
+    let inset = std.num.max(0, (w - 908) / 2)
+    let left = x + inset
+    let width = w - 2 * inset
+    text(left, top, width - 61, 43, 26, 2, WHITE, "Add to playlist")
+    dot_control(mut c, left + width - 18, top + 20, 34, I_X, .Back)
+    top += 60
+    wash(left, top, width, 112, 12, song.cover)
+    cover(song, left + 15, top + 15, 82, 8)
+    text(left + 117, top + 23, width - 149, 36, 20, 2, 0xffffff, song.title)
+    text(left + 117, top + 60, width - 149, 27, 14, 0, 0xf5e9ef, "${song.artist}   ·   ${time_label(song.duration)}")
+    top += 133
+    title_line(mut c, left, top, width, "Create a playlist", I_LIST_PLUS, .None)
+    top += 53
+    let field = width - 128
+    let hot = !posting && hit(mut c, left, top, field, 42, .SetName)
+    Desktop.box(left, top, field, 42, 8, if app.picker.input { RED } else if hot { MUTED } else { BORDER })
+    Desktop.box(left + 1, top + 1, field - 2, 40, 7, PANEL)
+    if app.picker.input { paint_field(left + 14, top + 3, field - 28, 36, 14, app.picker.draft.text, app.picker.draft.caret, app.picker.draft.select_all) }
+    if app.picker.draft.text.is_empty() { text(left + 18, top, field - 29, 42, 14, 0, MUTED, "Playlist title") }
+    else if !app.picker.input { text(left + 14, top, field - 27, 42, 14, 1, WHITE, app.picker.draft.text) }
+    fill_button(mut c, left + field + 13, top + 4, 115, I_PLUS, if app.social.op == CREATE_SET { "Saving…" } else { "Create" }, if posting { .None } else { .SubmitSet(0) })
+    top += 49
+    setting(mut c, left, top, width, if app.picker.hidden { "Private playlist" } else { "Public playlist" }, app.picker.hidden, if posting { .None } else { .TogglePrivacy })
+    top += 65
+    title_line(mut c, left, top, width, "Your playlists", I_LIBRARY, .None)
+    let busy = app.sync.op == 25 || app.sync.op == 20
+    icon(mut c, left + width - 18, top + 15, I_REFRESH_CW, 16, MUTED, if busy || posting { .None } else { .Read(25, false) })
+    top += 47
+    if app.sync.owned.is_empty() {
+        if busy { skeleton(left, top, width, 3); top += 211 }
+        else {
+            text(left, top, width, 36, 14, 0, MUTED, if app.sync.failed[25] { "Couldn’t load your playlists. Refresh to try again." } else { "Create your first playlist above." })
+            top += 61
+        }
+    }
+    for item in app.sync.owned {
+        if top < c.bottom && top + 69 > c.clip_top {
+            let added = item.tracks.contains(song.id)
+            let _ = hit(mut c, left, top, width - 125, 67, .Go(.OwnSet(item.id)))
+            if item.art.is_empty() || !image(left, top + 7, 53, 53, 7, -1, item.art) {
+                Desktop.box(left, top + 7, 53, 53, 7, SURFACE)
+                Desktop.glyph(left + 27, top + 33, 18, I_LIST_MUSIC, RED)
+            }
+            text(left + 69, top + 7, width - 214, 26, 15, 1, WHITE, item.title)
+            let status = if item.hidden { "Private" } else { "Public" }
+            let label = if item.total == 1 { "1 track" } else { "${item.total} tracks" }
+            text(left + 69, top + 33, width - 184, 23, 13, 0, MUTED, "$label   ·   $status")
+            let saving = posting && item.id == app.picker.destination
+            muted_button(mut c, left + width - 111, top + 16, 111, if added { I_CHECK } else { I_PLUS },
+                if added { "Added" } else if saving { "Saving…" } else { "Add" }, if added || posting { .None } else { .SubmitSet(item.id) })
+        }
+        top += 70
+    }
+    if !app.sync.cursors[25].is_empty() {
+        muted_button(mut c, left + width / 2 - 85, top + 10, 170, I_CHEVRON_DOWN, if busy { "Loading…" } else { "More playlists" }, if busy || posting { .None } else { .Read(25, true) })
+        top += 55
+    }
+    top - y + 12
+}
+
+priv fn private_playlists(mut c: Canvas, app: App, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let top = y
+    for item in app.sync.owned {
+        if !item.hidden { continue }
+        if top == y {
+            title_line(mut c, x, top, w, "Private playlists", I_BOOKMARK, .None)
+            top += 45
+        }
+        if top < c.bottom && top + 68 > c.clip_top {
+            let hot = hit(mut c, x, top, w, 66, .Go(.OwnSet(item.id)))
+            if hot { Desktop.box(x, top, w, 66, 8, HOVER) }
+            if item.art.is_empty() || !image(x + 7, top + 7, 52, 52, 6, -1, item.art) {
+                Desktop.box(x + 7, top + 7, 52, 52, 6, SURFACE)
+                Desktop.glyph(x + 33, top + 33, 20, I_LIST_MUSIC, RED)
+            }
+            text(x + 73, top + 8, w - 119, 25, 15, 1, WHITE, item.title)
+            text(x + 73, top + 33, w - 119, 21, 13, 0, MUTED, if item.total == 1 { "1 track" } else { "${item.total} tracks" })
+            Desktop.glyph(x + w - 23, top + 33, 17, I_CHEVRON_RIGHT, if hot { WHITE } else { MUTED })
+        }
+        top += 70
+    }
+    if top > y { top += 21 }
+    top - y
+}
+
+priv fn own_set_page(mut c: Canvas, app: App, id: u64, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let title = "Your playlist"
+    let hidden = true
+    let art = ""
+    let count: u64 = 0
+    for set in app.sync.owned {
+        if set.id != id { continue }
+        title = set.title.clone()
+        art = set.art.clone()
+        hidden = set.hidden
+        count = set.total
+        break
+    }
+    let list = rows(app, app.page)
+    if art.is_empty() && !list.is_empty() { art = app.songs[list[0]].cover.clone() }
+    wash(x, y + 6, w, 183, 13, art)
+    if art.is_empty() || !image(x + w - 162, y + 26, 143, 143, 8, -1, art) {
+        Desktop.box(x + w - 162, y + 26, 143, 143, 8, SURFACE)
+        Desktop.glyph(x + w - 90, y + 97, 48, I_LIST_MUSIC, MUTED)
+    }
+    text(x + 27, y + 37, w - 225, 24, 12, 2, 0xf5eeef, if hidden { "PRIVATE PLAYLIST" } else { "PLAYLIST" })
+    text(x + 27, y + 64, w - 215, 43, 27, 2, 0xffffff, title)
+    let caption = if count == 1 { "1 track" } else { "$count tracks" }
+    text(x + 27, y + 111, w - 215, 24, 14, 0, 0xf0e8ee, "${account_name(app)}  ·  $caption")
+    let top = y + 211
+    let busy = app.sync.op == 37 || !app.sync.loaded[37] && !app.sync.failed[37] && !app.offline
+    if !list.is_empty() {
+        collection_controls(mut c, app, list, x, top, w, false)
+        top += 53
+        top += track_rows(mut c, app, list, x, top, w)
+    } else if busy { skeleton(x, top, w, 4); top += 274 }
+    else if app.offline {
+        top += content_message(mut c, x, top, w, I_CLOUD_OFF, "You’re offline", "Connect to load this playlist.", "Go online", .Offline)
+    } else if app.sync.failed[37] {
+        top += content_message(mut c, x, top, w, I_CLOUD_OFF, "Couldn’t open this playlist", "Check the selected account and try again.", "Retry", .Read(37, false))
+    } else if app.sync.cursors[37].is_empty() {
+        top += content_message(mut c, x, top, w, I_LIST_MUSIC, if count > 0 { "No public tracks available" } else { "This playlist is empty" },
+            "Use a track’s menu to add it to your playlist.", "Find tracks", .Search)
+    }
+    if !app.sync.cursors[37].is_empty() {
+        muted_button(mut c, x + w / 2 - 78, top + 9, 156, I_CHEVRON_DOWN, if busy { "Loading…" } else { "Load more" }, if busy { .None } else { .Read(37, true) })
+        top += 57
+    } else if !list.is_empty() && count > list.len() {
+        text(x, top + 13, w, 23, 13, 0, MUTED, "Private and unavailable tracks are omitted.")
+        top += 46
+    }
+    top - y + 13
+}

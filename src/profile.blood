@@ -1,0 +1,255 @@
+namespace blooddrop
+
+priv fn tile_grid(mut c: Canvas, app: App, tiles: Vec<Tile>, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    if tiles.is_empty() { return 0 }
+    let cols = std.num.clamp((w + 22) / 195, 2, 9)
+    let gap = std.num.clamp(w / 31, 18, 42)
+    let d = (w - gap * (cols - 1)) / cols
+    let height = d + 69
+    for i in 0..tiles.len() {
+        let top = y + i.to_i32() / cols * height
+        if top > c.bottom { break }
+        if top + height > c.clip_top {
+            tile_ui(mut c, app, tiles[i], x + i.to_i32() % cols * (d + gap), top, d)
+        }
+    }
+    (tiles.len().to_i32() + cols - 1) / cols * height
+}
+
+priv fn user_list(mut c: Canvas, app: App, people: Vec<u64>, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let top = y
+    for p in people {
+        if top > c.bottom || top + 96 < c.clip_top { top += 96; continue }
+        let a = app.browse.people[p]
+        let over = hit(mut c, x, top, w - 134, 95, .Person(p))
+        portrait(x, top + 12, 68, a.avatar)
+        text(x + 84, top + 12, w - 231, 26, 17, 1, if over { RED } else { WHITE }, a.name)
+        text(x + 84, top + 39, w - 240, 20, 13, 0, SOFT, if a.location.is_empty() { "@${a.handle}" } else { a.location })
+        Desktop.glyph(x + 91, top + 72, 13, I_USERS, MUTED)
+        text(x + 105, top + 60, w - 249, 23, 12, 0, MUTED, "${compact(a.followers)} followers  ·  ${compact(a.tracks)} tracks")
+        artist_button(mut c, app, p, x + w - 125, top + 29, 125)
+        Desktop.box(x, top + 94, w, 1, 0, EDGE)
+        top += 96
+    }
+    top - y
+}
+
+priv fn set_grid(mut c: Canvas, app: App, sets: Vec<u64>, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let tiles: Vec<Tile> = []
+    for k in sets { tiles.push(.Collection(k)) }
+    tile_grid(mut c, app, tiles, x, y, w)
+}
+
+priv fn creator_banner(mut c: Canvas, app: App, p: u64, x: i32, y: i32, w: i32, h: i32) needs { Desktop } {
+    let a = app.browse.people[p]
+    if a.banner.is_empty() || !image(x, y, w, h, 15, -1, a.banner) {
+        let tint = a.avatar.clone()
+        // Give artists without a header a color from their own latest artwork.
+        for tab in [2u64, 0, 1] {
+            let found = for n in a.tabs[tab].songs {
+                if app.songs[n].uploader == a.id && !app.songs[n].cover.is_empty() {
+                    tint = app.songs[n].cover.clone()
+                    break true
+                }
+            } else { false }
+            if found { break }
+        }
+        wash(x, y, w, h, 15, tint)
+    }
+    Desktop.shade(x, y, w, h, 15, 0xb5080408, 0x2c060408)
+    let d = h - 54
+    Desktop.shade(x + 23, y + 24, d + 6, d + 6, d / 2 + 3, 0x90ffffff, 0x29ffffff)
+    if a.avatar.is_empty() { monogram(if a.name.is_empty() { a.handle } else { a.name }, x + 26, y + 27, d, d / 2) }
+    else { portrait(x + 26, y + 27, d, a.avatar) }
+    let left = x + d + 53
+    let width = w - d - 75
+    let mid = y + h / 2
+    let name = if a.name.is_empty() { "@${a.handle}" } else { a.name }
+    let size = if w >= 960 { 34 } else { 28 }
+    let badge = if a.verified { 31 } else { 0 }
+    text(left, mid - 68, width - badge, 46, size, 2, 0xffffff, name)
+    if a.verified {
+        let bx = left + std.num.min(width - 26, width_of(name, size, 2) + 18)
+        Desktop.box(bx - 10, mid - 54, 20, 20, 10, 0x437cfd)
+        Desktop.glyph(bx, mid - 44, 14, I_CHECK, 0xffffff)
+    }
+    let subtitle = if name != "@${a.handle}" { "@${a.handle}" }
+                   else if !a.full_name.is_empty() && a.full_name != name { a.full_name.clone() }
+                   else { "${compact(a.followers)} followers" }
+    if !a.location.is_empty() { subtitle.push("   ·   ${a.location}") }
+    text(left, mid - 19, width, 23, 14, 0, 0xe8e6ea, subtitle)
+    let list = rows(app, .Creator(p, 0))
+    let pos = left
+    if !list.is_empty() {
+        fill_button(mut c, pos, mid + 26, 105, I_PLAY, "Play all", .PlayAll(.Creator(p, 0), false))
+        pos += 114
+    }
+    if a.id > 0 && !app.offline {
+        artist_button(mut c, app, p, pos, mid + 26, 124)
+        pos += 133
+    }
+    dot_control(mut c, pos + 17, mid + 43, 34, I_LINK, .CopyArtist(p))
+    if a.id > 0 && a.id != app.web_user && !app.offline && !app.api && pos + 80 < left + width {
+        dot_control(mut c, pos + 60, mid + 43, 34, I_MAIL, .Go(.Conversation(p)))
+    }
+}
+
+priv fn creator_stats(mut c: Canvas, app: App, p: u64, x: i32, y: i32, w: i32) needs { Desktop } {
+    let a = app.browse.people[p]
+    let values = [a.followers, a.following, a.tracks]
+    let labels = ["Followers", "Following", "Tracks"]
+    let tabs = [7u64, 8u64, 2u64]
+    for i in 0..3u64 {
+        let wi = w / 3
+        let left = x + i.to_i32() * wi
+        let hot = hit(mut c, left, y, wi, 57, .Go(.Creator(p, tabs[i])))
+        if i > 0 { Desktop.box(left, y + 9, 1, 39, 0, EDGE) }
+        center(left, y + 2, wi, 22, 12, 0, if hot { WHITE } else { MUTED }, labels[i])
+        center(left, y + 22, wi, 28, 19, 1, if hot { RED } else { WHITE }, compact(values[i]))
+    }
+}
+
+priv fn creator_rail(mut c: Canvas, app: App, p: u64, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let a = app.browse.people[p]
+    creator_stats(mut c, app, p, x, y, w)
+    let top = y + 70
+    if !a.bio.is_empty() {
+        let cap = if a.expanded { 32000 } else { 123 }
+        let height = Desktop.paragraph(x, top, w, cap, SOFT, std.sys.utf8_to_utf16_nul(a.bio))
+        top += std.num.min(height, cap)
+        if height > 123 {
+            inline_link(mut c, x, top + 4, 93, if a.expanded { "Show less" } else { "Show more" }, .ArtistBio(p))
+            top += 31
+        }
+        top += 14
+    }
+    let likes = a.tabs[6].songs
+    if !likes.is_empty() {
+        title_line(mut c, x, top, w, "${compact(a.likes)} likes", I_HEART, .Go(.Creator(p, 6)))
+        top += 42
+        for i in 0..std.num.min(3, likes.len()) {
+            if top < c.bottom && top + 56 > c.clip_top { mini_track(mut c, app, likes[i], x, top, w) }
+            top += 57
+        }
+        top += 17
+    }
+    let people = a.tabs[8].people
+    if !people.is_empty() {
+        title_line(mut c, x, top, w, "Following", I_USERS, .Go(.Creator(p, 8)))
+        top += 48
+        for i in 0..std.num.min(5, people.len()) {
+            if top < c.bottom && top + 58 > c.clip_top {
+                let person = app.browse.people[people[i]]
+                let d = std.num.min(51, w / 5 - 7)
+                let left = x + i.to_i32() * (w - d) / 4
+                if hit(mut c, left, top, d, d, .Person(people[i])) { Desktop.box(left - 2, top - 2, d + 4, d + 4, d / 2 + 2, RED) }
+                portrait(left, top, d, person.avatar)
+            }
+        }
+        top += 65
+    }
+    top - y
+}
+
+priv fn profile_discussion(mut c: Canvas, app: App, comments: Vec<ProfileComment>, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let top = y
+    for entry in comments {
+        let n = entry.song
+        let t = app.songs[n]
+        let left = x + 91
+        let offset = if entry.at.is_some() { 59 } else { 0 }
+        if top <= c.bottom && top + 4096 > c.clip_top {
+            let over = hit(mut c, x, top + 11, 74, 74, .Go(.Detail(n)))
+            cover(t, x, top + 11, 74, 7)
+            if over { Desktop.shade(x, top + 11, 74, 74, 7, 0x55000000, 0x55000000); Desktop.glyph(x + 37, top + 48, 24, I_ARROW_UP_RIGHT, 0xffffff) }
+            let hot = hit(mut c, left, top + 8, w - 200, 24, .Go(.Detail(n)))
+            text(left, top + 7, w - 202, 26, 16, 1, if hot { RED } else { WHITE }, t.title)
+            let artist = hit(mut c, left, top + 33, w - 165, 21, .Artist(n))
+            text(left, top + 31, w - 164, 23, 13, 0, if artist { RED } else { MUTED }, t.artist)
+            right(x + w - 103, top + 9, 103, 22, 12, MUTED, if entry.created.is_empty() { "Just now" } else { time_ago(entry.created) })
+            if entry.at is .Some(ms) {
+                let timed = hit(mut c, left, top + 59, 49, 22, .Timestamp(n, ms))
+                Desktop.box(left, top + 59, 49, 22, 5, if timed { HOVER } else { SURFACE })
+                center(left, top + 59, 49, 22, 12, 1, if timed { WHITE } else { RED }, time_label(ms))
+            }
+            heart(mut c, x + w - 55, top + 66, app, n)
+            icon(mut c, x + w - 17, top + 66, I_ELLIPSIS, 17, MUTED, .TrackMenu(n))
+        }
+        let h = Desktop.paragraph(left + offset, top + 60, w - 174 - offset, 4096, SOFT, std.sys.utf8_to_utf16_nul(entry.body))
+        top += 83 + std.num.clamp(h, 21, 4096)
+        if top < c.bottom && top >= c.clip_top { Desktop.box(x, top, w, 1, 0, EDGE) }
+    }
+    top - y
+}
+
+priv fn creator_page(mut c: Canvas, app: App, p: u64, tab: u64, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let a = app.browse.people[p]
+    let h = std.num.clamp(w / 5, 193, 260)
+    if y + h >= c.clip_top { creator_banner(mut c, app, p, x, y + 6, w, h) }
+    let top = y + h + 17
+    let labels = ["All", if w < 700 { "Popular" } else { "Popular tracks" }, "Tracks", "Albums", "Playlists", "Reposts", "Likes", "Followers", "Following", "Comments"]
+    let left = x
+    let gap = if w > 805 { 25 } else if w >= 640 { 14 } else { 10 }
+    Desktop.box(x, top + 40, w, 1, 0, EDGE)
+    for i in [0u64, 1, 2, 3, 4, 5, 6, 9] {
+        let d = std.num.max(34, width_of(labels[i], 14, 1) + 6)
+        if left + d > x + w {
+            left = x
+            top += 43
+            Desktop.box(x, top + 40, w, 1, 0, EDGE)
+        }
+        tab_button(mut c, left, top, d, labels[i], tab == i, .Go(.Creator(p, i)))
+        left += d + gap
+    }
+    top += 58
+    let rail = if w >= 850 { std.num.clamp(w / 4, 248, 317) } else { 0 }
+    let width = if rail == 0 { w } else { w - rail - 43 }
+    let bottom = top
+    if rail > 0 {
+        bottom += creator_rail(mut c, app, p, x + w - rail, top, rail)
+        Desktop.box(x + w - rail - 21, top + 4, 1, std.num.max(125, bottom - top), 0, EDGE)
+    } else {
+        creator_stats(mut c, app, p, x, top, w)
+        top += 67
+        if !a.bio.is_empty() {
+            let cap = if a.expanded { 32000 } else { 45 }
+            let lines = Desktop.paragraph(x, top, w, cap, SOFT, std.sys.utf8_to_utf16_nul(a.bio))
+            top += std.num.min(cap, lines)
+            if lines > 45 {
+                inline_link(mut c, x, top, 93, if a.expanded { "Show less" } else { "Show more" }, .ArtistBio(p))
+                top += 27
+            }
+            top += 13
+        }
+    }
+    let section = if tab == 0 { 2u64 } else { tab }
+    let list = a.tabs[section]
+    let songs = creator_rows(app, p, tab)
+    let empty = list.people.is_empty() && list.sets.is_empty() && songs.is_empty()
+    if tab == 7 || tab == 8 {
+        text(x, top, width, 34, 21, 1, WHITE, labels[tab])
+        top += 43
+    }
+    if empty {
+        if app.offline {
+            top += content_message(mut c, x, top, width, I_CLOUD_OFF, "You’re offline", "Connect to see this profile.", "Go online", .Offline)
+        } else if a.failed || list.failed || app.browse.client_failed {
+            top += content_message(mut c, x, top, width, I_CLOUD_OFF, "Couldn’t load ${labels[tab]}", "This profile may be temporarily unavailable.", "Try again", .RetryBrowse)
+        } else if !list.loaded || (tab == 0 && app.jobs[ARTIST_REPOSTS] != 0) {
+            skeleton(x, top, width, 3)
+            top += 213
+        } else {
+            let types = ["public tracks", "popular tracks", "tracks", "albums", "playlists", "reposts", "likes", "followers", "accounts", "comments"]
+            let caption = if tab == 8 { "This artist isn’t following anyone yet." } else { "@${a.handle} has no public ${types[tab].replace("public ", "")} here." }
+            top += content_message(mut c, x, top, width, I_DISC_3, "No ${types[tab]} yet", caption, "Search SoundCloud", .Search)
+        }
+    } else {
+        if !list.sets.is_empty() { top += set_grid(mut c, app, list.sets, x, top + 9, width) + 9 }
+        if !list.people.is_empty() { top += user_list(mut c, app, list.people, x, top, width) }
+        if tab == 9 { top += profile_discussion(mut c, app, list.comments, x, top, width) }
+        else { top += feed_list(mut c, app, songs, x, top, width) }
+        let slot = match section { 8 => ARTIST_PEOPLE, 6 => ARTIST_LIKES, 5 => ARTIST_REPOSTS, _ => ARTIST_LIST }
+        top += more_button(mut c, x, top, width, list, app.jobs[slot] != 0)
+    }
+    std.num.max(top, bottom) - y + 20
+}

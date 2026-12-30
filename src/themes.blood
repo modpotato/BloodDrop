@@ -1,0 +1,232 @@
+namespace blooddrop
+
+// The palette order matches the named color roles in draw.blood.
+@derive(std.Json)
+priv struct Style { colors: Vec<u32>, values: Vec<i32>, font: str }
+
+@derive(std.Json)
+priv struct Appearance { mode: u64, custom: Style }
+
+priv fn preset(mode: u64) -> Style {
+    if mode == 1 {
+        return Style { colors: [
+        0x111111, 0x151515, 0x282828, 0x262626, 0xf7f7f8, 0xc1c1c7,
+        0x98989f, 0xff4437, 0x222222, 0x421d15, 0x261918, 0x1b1515,
+        0x424242, 0x241f1f, 0xff4437, 0xffffff, 0xff626b, 0x1a1a1a,
+        0xbcbcbc, 0xd6d6d6, 0x505052, 0xc1c1c7, 0xf7f7f8, 0x79797e,
+        0x111111, 0x961532, 0xff4437, 0x6a272b, 0x111111, 0x111111,
+        0xff4437, 0xff4437],
+        values: [0, 7, 22, 104, 89, 18, 5, 188, 0, 202, 1, 0, 0, 0, 1, 1, 5, 43], font: "" }
+    }
+    Style { colors: [
+        0x0e0509, 0x19080f, 0x42121e, 0x471321, 0xfff6f5, 0xecccd3,
+        0xbd919f, 0xff3656, 0x290c15, 0x8f001d, 0x4e0819, 0x220810,
+        0x681627, 0x2d0c16, 0xd5072c, 0xfff5f5, 0xff2346, 0x210711,
+        0xff2548, 0xffe7e9, 0x592033, 0xfc153f, 0xff3251, 0x9c5060,
+        0x66061e, 0xa90020, 0xff3851, 0x850f25, 0x13050b, 0x110509,
+        0xff1036, 0xff2848],
+        values: [0, 9, 22, 104, 85, 17, 5, 192, 4, 202, 1, 70, 85, 4, 1, 1, 5, 44], font: "" }
+}
+
+priv fn valid_style(style: Style) -> bool {
+    if style.colors.len() != 32 || style.values.len() != 18 || style.font.len() > 30 { return false }
+    for color in style.colors { if color > 0xffffff { return false } }
+    for c in style.font.chars() { if c < 32 { return false } }
+    for i in 0..style.values.len() {
+        if adjusted(i, style.values[i], 0) != style.values[i] { return false }
+    }
+    true
+}
+
+priv fn adjusted(i: u64, v: i32, dir: i32) -> i32 {
+    let floor: Vec<i32> = [-2, 0, 0, 88, 15, 3, 3, 120, 0, 178, 0, 0, 0, 0, 0, 0, 0, 30]
+    let ceil: Vec<i32> = [3, 30, 40, 128, 100, 35, 7, 280, 48, 260, 1, 100, 100, 12, 1, 1, 10, 48]
+    let step: Vec<i32> = [1, 1, 2, 4, 5, 2, 1, 8, 4, 6, 1, 5, 5, 1, 1, 1, 1, 2]
+    std.num.clamp(v + dir * step[i], floor[i], ceil[i])
+}
+
+priv fn read_appearance() -> Appearance needs { std.sys.Fs } {
+    let json = std.sys.Fs.read_text(".local/appearance.json") ?? ""
+    if (try std.json.decode<Appearance>(json)) is .Ok(a) {
+        if a.mode < 3 && valid_style(a.custom) { return move a }
+    }
+    Appearance { mode: 0, custom: preset(0) }
+}
+
+priv fn update_style(mut app: App) {
+    app.style = if app.look.mode == 2 { app.look.custom.clone() } else { preset(app.look.mode) }
+}
+
+priv fn theme_edit(mut app: App, edit: Edit) needs { Desktop, std.sys.Fs } fails { std.sys.IoError } {
+    match edit {
+        .Mode(n) => { app.look.mode = n; app.scroll = 0 },
+        .Base(n) => { app.look.custom = preset(n); app.look.mode = 2 },
+        .Hex(i) => {
+            app.editing_color = .Some(i)
+            app.hex_input = ""
+            return
+        },
+        .Apply(i, value) => { app.look.custom.colors[i] = value },
+        .Color(i) => {
+            let before = app.look.custom.colors[i]
+            app.look.custom.colors[i] = Desktop.color_pick(before)
+        },
+        .Adjust(i, dir) => {
+            let old = app.look.custom.values[i]
+            app.look.custom.values[i] = adjusted(i, old, dir)
+        },
+        .Font => {
+            let buf: Vec<u16> = Vec.filled(64, 0)
+            let len = Desktop.font_pick(mut buf, 64)
+            if len > 0 {
+                let name = std.sys.utf16_slice_to_utf8(buf[0..len.to_u64()]) ?? ""
+                if name.len() <= 30 { app.look.custom.font = move name }
+                else { app.error = "Choose a shorter font family name." }
+            }
+        },
+        .File(save_file) => {
+            let buf: Vec<u16> = Vec.filled(32768, 0)
+            let len = Desktop.theme_pick(mut buf, 32768, if save_file { 1 } else { 0 })
+            if len == 0 { return }
+            let path = std.sys.utf16_slice_to_utf8(buf[0..len.to_u64()]) ?? ""
+            if !std.text.ascii_lower_str(path).ends_with(".json") { app.error = "Choose a JSON theme file."; return }
+            if save_file { std.sys.write_text(path, std.json.encode(app.style))?; return }
+            let raw = std.sys.Fs.read_text(path) ?? ""
+            let .Ok(style) = try std.json.decode<Style>(raw) else { app.error = "Invalid BloodDrop theme file."; return }
+            if !valid_style(style) { app.error = "This theme contains unsupported settings."; return }
+            app.look.custom = move style
+            app.look.mode = 2
+        }
+    }
+    update_style(mut app)
+    std.sys.Fs.make_dir_all(".local")?
+    std.sys.write_text(".local/appearance.json", std.json.encode(app.look))?
+}
+
+@derive(Copy, Eq)
+priv enum Edit { Mode(u64), Base(u64), Color(u64), Adjust(u64, i32), Font, File(bool), Hex(u64), Apply(u64, u32) }
+
+priv fn hex_value(s: str) -> Option<u32> {
+    if s.len() != 6 { return .None }
+    let v: u32 = 0
+    for ch in std.text.ascii_lower_str(s).chars() {
+        v *= 16
+        if ch >= 48 && ch <= 57 { v += ch - 48 }
+        else if ch >= 97 && ch <= 102 { v += ch - 87 }
+        else { return .None }
+    }
+    .Some(v)
+}
+
+priv fn hex_code(rgb: u32) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "#"
+    for i in 0..6u64 {
+        let n = (rgb >> (20u32 - i.to_u32() * 4) & 15).to_u64()
+        out.push(digits[n..n+1])
+    }
+    move out
+}
+
+priv fn theme_chip(mut c: Canvas, x: i32, y: i32, w: i32, caption: str, edit: Edit) needs { Desktop } {
+    let hot = hit(mut c, x, y, w, 36, .Theme(edit))
+    Desktop.box(x, y, w, 36, 8, if hot { HOVER } else { SURFACE })
+    center(x + 3, y, w - 6, 36, 13, 1, WHITE, caption)
+}
+
+priv fn theme_modes(mut c: Canvas, app: App, x: i32, y: i32, w: i32) needs { Desktop } {
+    let d = (w - 24) / 3
+    let names = ["Blood", "UltraDark", "Custom"]
+    let styles = [preset(0), preset(1), app.look.custom.clone()]
+    for i in 0..3u64 {
+        let a = styles[i]
+        let l = x + i.to_i32() * (d + 12)
+        let chosen = i == app.look.mode
+        let hot = hit(mut c, l, y, d, 102, .Theme(.Mode(i)))
+        Desktop.box(l, y, d, 102, 12, if chosen { RED } else if hot { SOFT } else { BORDER })
+        Desktop.box(l + 2, y + 2, d - 4, 98, 10, a.colors[0])
+        Desktop.box(l + 14, y + 14, d - 28, 40, 7, a.colors[8])
+        let bars: Vec<i32> = [6, 12, 18, 11, 6, 15, 23, 14, 19, 26, 14, 8, 12, 18, 10, 6]
+        for j in 0..bars.len() {
+            let cx = l + 26 + j.to_i32() * (d - 54) / 15
+            Desktop.box(cx, y + 34 - bars[j] / 2, 3, bars[j], 1, if j < 10 { a.colors[21] } else { a.colors[23] })
+        }
+        text(l + 16, y + 59, d - 48, 34, 15, 1, a.colors[4], names[i])
+        if chosen { Desktop.glyph(l + d - 23, y + 76, 17, I_CHECK, a.colors[7]) }
+    }
+}
+
+priv fn appearance_page(mut c: Canvas, app: App, x: i32, y: i32, width: i32) -> i32 needs { Desktop } {
+    let w = width
+    text(x, y, w, 27, 19, 1, WHITE, "Theme")
+    theme_modes(mut c, app, x, y + 41, w)
+    let top = y + 164
+    let custom = app.look.mode == 2
+    if !custom {
+        text(x, top, w, 30, 15, 0, SOFT, "Choose Custom to change colors, fonts and player effects.")
+        top += 52
+    }
+    let slim = w < 556
+    theme_chip(mut c, x, top, if slim { 93 } else { 112 }, "Import", .File(false))
+    theme_chip(mut c, x + if slim { 101 } else { 121 }, top, if slim { 93 } else { 112 }, "Export", .File(true))
+    if custom {
+        theme_chip(mut c, x + w - 282, top, 128, "Use Blood", .Base(0))
+        theme_chip(mut c, x + w - 145, top, 145, "Use UltraDark", .Base(1))
+    }
+    top += 53
+    setting(mut c, x, top, w, "Frosted player background", app.glass, .Glass)
+    setting(mut c, x, top + 42, w, "Show waveforms when available", app.wave, .Wave)
+    if !custom { return top + 103 - y }
+    top += 108
+    text(x, top, w, 33, 19, 1, WHITE, "Typography and layout")
+    let font = if app.style.font.is_empty() { "Segoe UI" } else { app.style.font.clone() }
+    theme_chip(mut c, x + w - 216, top, 216, font, .Font)
+    top += 52
+    let labels = ["Text size", "Artwork corners", "Player corners", "Player height", "Glass tint", "Blur radius",
+        "Covers per row", "Cover size", "Row spacing", "Sidebar width", "Library panel", "Background glow",
+        "Drip length", "Grain", "Round avatars", "Show player art", "Player shadow", "Seek bar width"]
+    let d = (w - 22) / 2
+    for i in 0..labels.len() {
+        let l = x + (i % 2).to_i32() * (d + 22)
+        let t = top + (i / 2).to_i32() * 44
+        if t < -12 || t > c.h { continue }
+        let value = app.style.values[i]
+        let toggle = i == 10 || i == 14 || i == 15
+        if toggle {
+            setting(mut c, l, t, d, labels[i], value != 0, .Theme(.Adjust(i, if value == 0 { 1 } else { -1 })))
+        } else {
+            text(l + 2, t, d - 107, 42, 14, 1, SOFT, labels[i])
+            icon(mut c, l + d - 90, t + 21, I_MINUS, 15, MUTED, .Theme(.Adjust(i, -1)))
+            center(l + d - 72, t, 39, 42, 14, 1, WHITE, "$value")
+            icon(mut c, l + d - 16, t + 21, I_PLUS, 15, MUTED, .Theme(.Adjust(i, 1)))
+        }
+        Desktop.box(l, t + 43, d, 1, 0, EDGE)
+    }
+    top += 421
+    text(x, top, 105, 36, 19, 1, WHITE, "Colors")
+    right(x + 105, top, w - 105, 36, 13, MUTED, "Click a swatch or edit its hex code and press Enter")
+    top += 47
+    let roles = ["Background", "Queue panel", "Hover", "Separators", "Primary text", "Secondary text",
+        "Muted text", "Accent", "Cards and fields", "Active navigation", "Account left", "Account right",
+        "Outlines", "Menu tint", "Buttons", "Button text", "Button hover", "Player surface",
+        "Play ring", "Play and skip", "Slider track", "Progress", "Volume", "Waveform",
+        "Background glow", "Liquid", "Liquid highlight", "Error message", "Left sidebar", "Right sidebar",
+        "Drop logo", "Likes"]
+    for i in 0..roles.len() {
+        let l = x + (i % 2).to_i32() * (d + 22)
+        let t = top + (i / 2).to_i32() * 46
+        if t < -13 || t > c.h { continue }
+        let rgb = app.style.colors[i]
+        let hot = hit(mut c, l, t, d, 43, .Theme(.Color(i)))
+        if hot { Desktop.box(l, t, d, 43, 7, HOVER) }
+        Desktop.box(l + 6, t + 8, 27, 27, 7, BORDER)
+        Desktop.box(l + 7, t + 9, 25, 25, 6, rgb)
+        text(l + 45, t, d - 124, 43, 14, 1, WHITE, roles[i])
+        let hover_hex = hit(mut c, l + d - 83, t + 4, 83, 35, .Theme(.Hex(i)))
+        if app.editing_color == .Some(i) {
+            Desktop.box(l + d - 85, t + 6, 85, 32, 5, BORDER)
+            center(l + d - 85, t + 6, 85, 32, 13, 1, WHITE, "#${app.hex_input}│")
+        } else { right(l + d - 83, t, 78, 43, 12, if hover_hex { WHITE } else { MUTED }, hex_code(rgb)) }
+    }
+    top + 16 * 46 - y
+}

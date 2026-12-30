@@ -1,0 +1,283 @@
+namespace blooddrop
+
+// Cards refer to indices in the read-only discovery and music catalogs.
+@derive(Copy)
+priv enum Tile { Song(u64), Collection(u64) }
+
+priv fn group_ids(app: App, group: str) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for i in 0..app.home.cards.len() {
+        if app.home.cards[i].group == group && (app.home.cards[i].image > 0 || !app.home.cards[i].artwork.is_empty() || card_link(app.home.cards[i].url)) { ids.push(i) }
+    }
+    move ids
+}
+
+priv fn initials(title: str) -> str {
+    let result = ""
+    for word in title.trim().split(" ") {
+        if word.is_empty() { continue }
+        let start: u64 = if word.starts_with("@") && word.len() > 1 { 1 } else { 0 }
+        result.push(word[start..next_char(word, start)])
+        if text_count(result) == 2 { break }
+    }
+    std.text.ascii_upper_str(result)
+}
+
+// Monograms keep artists identifiable in cached lists even before the
+// connection returns or when a profile has no public picture.
+priv fn monogram(title: str, x: i32, y: i32, d: i32, r: i32) needs { Desktop } {
+    let a: Vec<u32> = [0xff643478, 0xff255878, 0xff95422e, 0xff457054, 0xff842646, 0xff4a4885]
+    let b: Vec<u32> = [0xff251630, 0xff12243a, 0xff34161c, 0xff1a2e2a, 0xff321d34, 0xff1a1740]
+    let i: u64 = 0
+    for c in title.chars() { i = (i * 31 + c.to_u64()) % a.len() }
+    Desktop.shade(x, y, d, d, r, a[i], b[i])
+    let mark = initials(title)
+    if mark.is_empty() { Desktop.glyph(x + d / 2, y + d / 2, d / 3, I_USER, SOFT) }
+    else { center(x, y, d, d, std.num.max(10, d / 3), 2, 0xf2eaf0, mark) }
+}
+
+priv fn card_caption(app: App, card: Card) -> str {
+    let caption = card.caption.replace("⠀", "").replace("​", "").trim()
+    if card.group == "mixes" || card.group == "daily" || caption == "Made for" ||
+        (card.group == "playback" && card.url.contains("/your-playback:")) {
+        let name = account_name(app)
+        return if name == "Local" { "Made for you" } else { "Made for $name" }
+    }
+    if caption.is_empty() { "SoundCloud" } else { move caption }
+}
+
+// Use album-style type and a record sleeve for missing yearly artwork.
+// Personal names are reserved for artist avatars.
+priv fn playback_jacket(card: Card, x: i32, y: i32, d: i32, r: i32) needs { Desktop } {
+    let year = ""
+    for part in card.title.split(" ") {
+        let value = std.num.parse_u64(part) ?? 0
+        if value >= 1900 && value <= 2200 { year = part.clone() }
+    }
+    let picks = card.title.contains("Picks")
+    let ink: u32 = if picks { 0x1b1323 } else { 0xfff7ea }
+    let stamp: u32 = if picks { 0xffe681 } else { 0xff4e16 }
+    if picks { Desktop.shade(x, y, d, d, r, 0xfff16965, 0xfffac445) }
+    else { Desktop.shade(x, y, d, d, r, 0xff342527, 0xff111214) }
+    let cx = x + d / 2
+    let cy = y + d * 7 / 10
+    let side = d / 2
+    Desktop.box(cx - side / 2, cy - side / 2, side, side, side / 2, 0x100f14)
+    for i in 1..6i32 { Desktop.ring(cx, cy, side - i * d / 25, 1, 0x3a343d) }
+    Desktop.box(cx - d / 11, cy - d / 11, d * 2 / 11, d * 2 / 11, d / 11, stamp)
+    Desktop.box(cx - 2, cy - 2, 4, 4, 2, 0x221417)
+    let big = if year.is_empty() { "ALL TIME" } else { year.clone() }
+    center(x + 2, y, d - 4, d / 3, if year.is_empty() { d / 6 } else { d / 4 }, 2, ink, big)
+    Desktop.box(x + d / 12, y + d * 3 / 10, d * 5 / 6, d / 6, 1, stamp)
+    center(x + 3, y + d * 3 / 10, d - 6, d / 6, if picks { d / 10 } else { d / 8 }, 2, 0x141318,
+        if picks { "EDITORS’ PICKS" } else if card.title.starts_with("Liked") { "LIKED BY" } else { "PLAYBACK" })
+}
+
+priv fn card_art(app: App, card: Card, x: i32, y: i32, d: i32, r: i32) needs { Desktop } {
+    if !card.artwork.is_empty() && image(x, y, d, d, r, -1, card_image(app, card)) { return }
+    if card.image != 0 && image(x, y, d, d, r, -1, "${profile_dir(app.profile)}/library/card-${card.image}.jpg") { return }
+    if card.group == "playback" && d >= 90 { playback_jacket(card, x, y, d, r) }
+    else { monogram(card.title, x, y, d, r) }
+}
+
+priv fn compact(value: u64) -> str {
+    if value < 1000 { return "$value" }
+    let unit: u64 = if value < 1000000 { 1000 } else { 1000000 }
+    let digit = value / (unit / 10) % 10
+    let mark = if unit == 1000 { "K" } else { "M" }
+    if digit == 0 { "${value / unit}$mark" } else { "${value / unit}.$digit$mark" }
+}
+
+priv fn section_tiles(app: App, k: u64) -> Vec<Tile> {
+    let tiles: Vec<Tile> = []
+    if k == 0 {
+        for id in group_ids(app, "playback") { tiles.push(.Collection(id)) }
+        let links: Set<str> = Set.new()
+        for item in tiles { if item is .Collection(idx) { let _ = links.insert(app.home.cards[idx].url.clone()) } }
+        for id in group_ids(app, "daily") {
+            if links.insert(app.home.cards[id].url.clone()) { tiles.push(.Collection(id)) }
+        }
+        for id in group_ids(app, "mixes") {
+            if tiles.len() >= app.style.values[6].to_u64() { break }
+            if links.insert(app.home.cards[id].url.clone()) { tiles.push(.Collection(id)) }
+        }
+    } else if k == 1 {
+        let people = group_ids(app, "recent")
+        let history = rows(app, .History)
+        if history.is_empty() && (app.web_user == 0 || (rows(app, .Likes).is_empty() && rows(app, .Feed).is_empty())) {
+            history = rows(app, .Library)
+            if app.web_user > 0 && !app.home.handle.is_empty() {
+                let other: Vec<u64> = []
+                let profile = "https://soundcloud.com/${app.home.handle}/"
+                for n in history { if !app.songs[n].url.starts_with(profile) { other.push(n) } }
+                history = move other
+            }
+        }
+        let listed: Vec<u64> = []
+        for n in history {
+            if app.prefs.history.contains(app.songs[n].id) || !app.songs[n].cover.is_empty() {
+                listed.push(n)
+            }
+        }
+        for n in history { if !listed.contains(n) { listed.push(n) } }
+        for i in 0..listed.len() {
+            if (i == 0 || i == 2) && i / 2 < people.len() { tiles.push(.Collection(people[i / 2])) }
+            tiles.push(.Song(listed[i]))
+        }
+    } else if k == 11 {
+        if app.web_user > 0 && !app.home.handle.is_empty() {
+            let profile = "https://soundcloud.com/${app.home.handle}/"
+            for n in rows(app, .Library) {
+                if app.songs[n].url.starts_with(profile) { tiles.push(.Song(n)) }
+            }
+        }
+    } else if k == 9 || k == 10 {
+        for n in rows(app, if k == 9 { .Likes } else { .Feed }) { tiles.push(.Song(n)) }
+    } else {
+        let group = match k {
+            2 => "related", 3 => "mixes", 4 => "curated", 5 => "stations", 6 => "picks",
+            12 => "trending", 13 => "spotlight", 14 => "editor", 15 => "album_picks", _ => "daily"
+        }
+        let used: Set<str> = Set.new()
+        if k == 3 {
+            for item in section_tiles(app, 0) { if item is .Collection(i) { let _ = used.insert(app.home.cards[i].url.clone()) } }
+        }
+        for n in group_ids(app, group) {
+            if used.insert(app.home.cards[n].url.clone()) { tiles.push(.Collection(n)) }
+        }
+    }
+    move tiles
+}
+
+priv fn tile_action(app: App, tile: Tile) -> Action {
+    match tile {
+        .Song(n) => .Go(.Detail(n)),
+        .Collection(k) => if !app.home.cards[k].url.contains("/sets/") { .Visit(k) } else { .Go(.Discover(k)) }
+    }
+}
+
+priv fn tile_ui(mut c: Canvas, app: App, item: Tile, x: i32, y: i32, d: i32) needs { Desktop } {
+    let action = tile_action(app, item)
+    let hover = hit(mut c, x, y, d, d + 41, action)
+    let title = ""
+    let sub = ""
+    let round = false
+    let play = action
+    match item {
+        .Collection(k) => {
+            let a = app.home.cards[k]
+            title = a.title.clone()
+            round = !a.url.contains("/sets/")
+            sub = if round { "${compact(a.followers)} followers" }
+                  else { card_caption(app, a) }
+            card_art(app, a, x, y, d, if round { d / 2 } else { 7 })
+            if action is .Go(p) { play = .PlayPage(p) }
+        },
+        .Song(n) => {
+            play = .Select(n)
+            title = app.songs[n].title.clone()
+            sub = app.songs[n].artist.clone()
+            cover(app.songs[n], x, y, d, 7)
+        }
+    }
+    if hover {
+        if play is .PlayPage(page) {
+            if app.offline && first_playable(app, rows(app, page)).is_none() { play = action }
+        }
+        let r = if round { d / 2 } else { 7 }
+        Desktop.shade(x, y, d, d, r, 0x99000000, 0x99000000)
+        let cx = x + d / 2
+        let cy = y + d / 2
+        let bright = hit(mut c, cx - 27, cy - 27, 54, 54, play)
+        Desktop.ring(cx, cy, 51, 2, if bright { WHITE } else { SOFT })
+        if play is .Visit(_) | .Site(_) { Desktop.glyph(cx, cy, 23, I_ARROW_UP_RIGHT, WHITE) }
+        else if play is .Go(_) { Desktop.glyph(cx, cy, 23, I_LIST_MUSIC, WHITE) }
+        else if item is .Song(n) {
+            if !playable(app, n) { Desktop.glyph(cx, cy, 21, I_DISC_3, WHITE) }
+            else { play_shape(cx, cy, 21, current(app) == n && app.playing, WHITE) }
+            heart(mut c, x + d - 48, y + d - 17, app, n)
+            icon(mut c, x + d - 17, y + d - 17, I_ELLIPSIS, 17, WHITE, .TrackMenu(n))
+        } else { play_shape(cx, cy, 21, false, WHITE) }
+    }
+    center(x - 4, y + d + 4, d + 8, 20, 14, 1, WHITE, title)
+    let hot = if item is .Song(n) { hit(mut c, x, y + d + 23, d, 19, .Artist(n)) } else { false }
+    center(x - 4, y + d + 24, d + 8, 17, 13, 0, if hot { RED } else { MUTED }, sub)
+}
+
+priv fn shelf(mut c: Canvas, app: App, k: u64, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let items = section_tiles(app, k)
+    if items.is_empty() { return 0 }
+    let cols = std.num.clamp((w + 24) / 168, 3, app.style.values[6])
+    let span = w - 23
+    let d = std.num.min(app.style.values[7], span / (cols + 1))
+    let replay = k == 0 && !group_ids(app, "playback").is_empty()
+    let top = y + if replay { 54 } else { 35 }
+    let height = top - y + d + 58 + app.style.values[8]
+    if y > c.h || y + height < 30 { return height }
+    let heading = match k {
+        0 => if replay { "Play it back" } else { "Made for you" },
+        1 => if rows(app, .History).is_empty() { "In your library" } else { "Recently Played" },
+        2 => "More of what you like", 3 => "Mixed for you",
+        4 => "Curated by SoundCloud", 5 => "Discover with Stations", 6 => "Liked by artists",
+        12 => "Trending by genre", 13 => "Artists to watch out for", 14 => "Our editor’s latest discoveries",
+        15 => "Albums for you", 9 => "Liked tracks", 10 => "From your feed", 11 => "Your uploads", _ => "Made for you"
+    }
+    let action: Action = match k {
+        1 => if rows(app, .History).is_empty() { Action.Go(.Library) } else { Action.Go(.History) },
+        9 => Action.Go(.Likes), 10 => Action.Go(.Feed), 11 => Action.Go(.Profile),
+        5 => if app.page != .Stations { Action.Go(.Stations) } else { Action.None }, _ => Action.None
+    }
+    if action != .None {
+        let hot = hit(mut c, x + w - 86, y, 86, 28, action)
+        right(x + w - 86, y, 79, 28, 12, if hot { WHITE } else { MUTED }, "View all")
+    }
+    text(x, y, w - 95, 27, 20, 1, WHITE, heading)
+    if replay {
+        let mixed = items.len() > group_ids(app, "playback").len()
+        text(x, y + 25, w - 40, 19, 13, 0, SOFT, if mixed { "Your year in music and mixes made for you." } else { "Relive the tracks that defined your year." })
+    }
+    let offset = app.offsets[k] % items.len()
+    for i in 0..std.num.min(cols.to_u64(), items.len()) {
+        let col = x + i.to_i32() * (span - d) / (cols - 1)
+        tile_ui(mut c, app, items[(offset + i) % items.len()], col, top, d)
+    }
+    if items.len() > cols.to_u64() {
+        let count = items.len()
+        let cy = top + d / 2
+        icon(mut c, x + w - 3, cy, I_CHEVRON_RIGHT, 20, SOFT, .Cycle { shelf: k, count, step: 1 })
+        if offset != 0 { icon(mut c, x - 16, cy, I_CHEVRON_LEFT, 18, SOFT, .Cycle { shelf: k, count, step: count - 1 }) }
+    }
+    height
+}
+
+priv fn gallery(mut c: Canvas, app: App, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let short = rows(app, .History).len() < 3
+    let sections: Vec<u64> = if app.page == .Stations { [5, 12, 2] }
+        else if short { [0, 2, 9, 4, 1, 10, 11, 15, 3, 13, 12, 5, 6, 14] }
+        else { [0, 1, 2, 15, 9, 10, 11, 3, 4, 13, 12, 5, 6, 14] }
+    let h: i32 = 0
+    if app.page == .Stations {
+        text(x, y, w, 42, 26, 2, WHITE, "Stations")
+        h += 61
+    }
+    for i in sections { h += shelf(mut c, app, i, x, y + h, w) }
+    if h == 0 || (app.page == .Stations && h == 61) {
+        if app.jobs[PUBLIC_CLIENT] != 0 || app.jobs[PICKS] != 0 || app.due != 0 || app.jobs[PROFILE_PAGE] != 0 || app.jobs[PUBLIC_LIKES] != 0 || app.jobs[UPLOADS] != 0 {
+            text(x, y, w, 42, 24, 1, WHITE, if app.page == .Stations { "Trending by genre" } else { "Discover" })
+            text(x, y + 48, w, 24, 14, 0, MUTED, if app.web_user > 0 { "Loading music for @${app.home.handle}" } else { "Loading SoundCloud picks…" })
+            for i in 0..3i32 {
+                let d = std.num.min((w - 44) / 3, 180)
+                let left = x + i * (d + 22)
+                Desktop.shade(left, y + 94, d, d, 9, SURFACE, PANEL)
+                Desktop.box(left, y + d + 108, d * 4 / 5, 10, 5, SURFACE)
+                Desktop.box(left, y + d + 127, d / 2, 8, 4, SURFACE)
+            }
+            return 340
+        }
+        if app.offline {
+            return content_message(mut c, x, y + h, w, I_CLOUD_OFF, "You’re offline", "Play local files or connect to load SoundCloud.", "Go online", .Offline) + h
+        }
+        return content_message(mut c, x, y + h, w, I_CLOUD, "Couldn’t load SoundCloud", "Check your connection and try again.", "Reload", .RetryBrowse) + h
+    }
+    h
+}

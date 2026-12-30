@@ -1,0 +1,146 @@
+namespace blooddrop
+
+// The web catalog's public track page includes the currently offered
+// transcodings. Read only the selected public track and its application ID.
+// A per-track playback grant expires and never enters the library or log.
+priv fn media_endpoint(track: std.json.Cursor, id: u64) -> str fails { std.json.Bad } {
+    if track.u64_or("id", 0)? != id || !track.bool_or("streamable", false)? ||
+        track.str_or("sharing", "public")? != "public" { return "" }
+    let policy = track.str_or("policy", "")?
+    if policy != "ALLOW" && policy != "MONETIZE" { return "" }
+    let formats = track.field("media")?.field("transcodings")?
+    let best = ""
+    let score: i32 = 0
+    while true {
+        let .Some(item) = formats.next_elem()? else { break }
+        if item.bool_or("snipped", false) ?? true { continue }
+        let .Ok(format) = try item.field("format") else { continue }
+        if (format.str_or("protocol", "") ?? "") != "hls" { continue }
+        let weight: i32 = match (item.str_or("preset", "") ?? "") {
+            "aac_160k" => 3, "aac_96k" => 2, "abr_sq" => 1, _ => 0
+        }
+        let url = item.str_or("url", "") ?? ""
+        if weight <= score || !url.starts_with("https://api-v2.soundcloud.com/media/soundcloud:tracks:$id/") ||
+            !url.ends_with("/stream/hls") || url.contains("?") || url.contains("..") || url.contains("#") { continue }
+        score = weight
+        best = move url
+    }
+    move best
+}
+
+priv fn hydration(data: [u8]) -> Vec<u8> {
+    let html = std.text.from_utf8_slice(data) ?? ""
+    let marker = "window.__sc_hydration"
+    let begin = html.find(marker) ?? html.len()
+    if begin == html.len() { return [] }
+    let left = html.find_from("[", begin + marker.len()) ?? html.len()
+    let right = html.find_from("</script>", left) ?? html.len()
+    if right <= left { return [] }
+    std.bytes.of_str(html[left..right])
+}
+
+priv fn playback_request(data: [u8], id: u64) -> str fails { std.json.Bad } {
+    let json = hydration(data)
+    if json.is_empty() { return "" }
+    let rows = std.json.Cursor.new(json)
+    let client = ""
+    let grant = ""
+    let endpoint = ""
+    while true {
+        let .Some(entry) = rows.next_elem()? else { break }
+        let tag = entry.str_or("hydratable", "") ?? ""
+        if tag == "apiClient" {
+            client = entry.field("data")?.str_or("id", "")?
+        } else if tag == "sound" {
+            let obj = entry.field("data")?
+            if obj.u64_or("id", 0)? != id { continue }
+            endpoint = media_endpoint(obj, id)?
+            grant = obj.str_or("track_authorization", "")?
+        }
+    }
+    if endpoint.is_empty() || grant.is_empty() || client.is_empty() { return "" }
+    endpoint.push("?client_id=")
+    std.url.encode_component(mut endpoint, client)
+    endpoint.push("&track_authorization=")
+    std.url.encode_component(mut endpoint, grant)
+    move endpoint
+}
+
+priv fn stream_url(data: [u8], official: bool) -> str {
+    let root = std.json.Cursor.new(data)
+    let fields: Vec<str> = if official { ["hls_aac_160_url", "hls_aac_96_url"] } else { ["url"] }
+    for field in fields {
+        let link = root.str_or(field, "") ?? ""
+        if link.len() >= 12288 || !link.starts_with("https://") || link.contains("\\") || link.contains("#") { continue }
+        let parts = link.split("/")
+        if parts.len() < 4 || parts[3].is_empty() { continue }
+        // The web catalog also serves AAC playlists from a dedicated host.
+        // Compare only the authority and preserve the signed URL verbatim.
+        let host = std.text.ascii_lower_str(parts[2])
+        if host != "playback.media-streaming.soundcloud.cloud" && !host.ends_with(".sndcdn.com") { continue }
+        if host.starts_with(".") || host.contains("..") { continue }
+        let ok = true
+        for c in host.chars() {
+            if !(c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45 || c == 46) { ok = false }
+        }
+        for c in link.chars() { if c <= 32 || c >= 127 { ok = false } }
+        if ok { return move link }
+    }
+    ""
+}
+
+priv fn stream_error(mut app: App, message: str) needs { AudioHost } {
+    load_track(mut app, false)
+    app.error = message.clone()
+}
+
+priv fn poll_resolver(mut app: App) needs { AudioHost } {
+    let size = AudioHost.resolve_size()
+    if size == 0 { return }
+    let data: Vec<u8> = Vec.filled(size.to_u64(), 0)
+    let n: i32 = 0
+    let status = AudioHost.resolve_read(mut data, mut n)
+    if status != 200 {
+        let message = match status {
+            401 => "SoundCloud requires valid authorization.",
+            403 => "SoundCloud denied playback of this track.",
+            429 => "SoundCloud rate limit reached. Try again later.",
+            404 => "SoundCloud could not find this track.",
+            _ => "Could not connect to the SoundCloud stream."
+        }
+        stream_error(mut app, message)
+        return
+    }
+    let id = app.songs[current(app)].id
+    if app.resolving == 1 {
+        let request = playback_request(data[0..n.to_u64()], id) ?? ""
+        if !request.is_empty() {
+            app.resolving = AudioHost.resolve(2, id, std.sys.utf8_to_utf16_nul(request))
+            if app.resolving > 0 { return }
+        }
+        stream_error(mut app, "No public AAC stream available for this track.")
+        return
+    }
+    let url = stream_url(data[0..n.to_u64()], app.resolving == 3)
+    if url.is_empty() { stream_error(mut app, "No supported SoundCloud stream returned."); return }
+    play_stream(mut app, url)
+}
+
+// Only the outstanding, selected private upload may consume this reply.
+// The URL goes straight to the player and is never part of a Track.
+priv fn owner_stream_url(app: App, data: [u8]) -> str {
+    if app.sync.op != OWNER_STREAM || app.resolving != OWNER_STREAM || !app.sync.identity_ok ||
+        app.web_key != app.profile || app.web_mode != 15 || !app.streaming || app.standby { return "" }
+    let n = current(app)
+    if !can_play_upload(app, n) || app.songs[n].id != app.sync.target { return "" }
+    let root = std.json.Cursor.new(data)
+    if (root.str_or("owner", "") ?? "") != "${app.web_user}" ||
+        (root.str_or("id", "") ?? "") != "${app.sync.target}" { return "" }
+    stream_url(data, false)
+}
+
+priv fn play_stream(mut app: App, url: str) needs { AudioHost } {
+    app.resolving = 0
+    let level = if app.muted { 0 } else { app.prefs.volume.to_i32() }
+    AudioHost.stream(std.sys.utf8_to_utf16_nul(url), level, std.num.min(app.prefs.position, 86399999).to_i32(), if app.playing { 1 } else { 0 })
+}

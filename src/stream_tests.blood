@@ -1,0 +1,71 @@
+namespace blooddrop
+
+test "stream resolver chooses the best complete public HLS variant for the exact track" {
+    let page = r#"<html><script>window.__sc_hydration = [{"hydratable":"apiClient","data":{"id":"fixture"}},{"hydratable":"sound","data":{"id":28,"streamable":true,"policy":"MONETIZE","track_authorization":"test+only","media":{"transcodings":[{"format":{"protocol":"hls"},"preset":"aac_96k","url":"https://api-v2.soundcloud.com/media/soundcloud:tracks:28/lower/stream/hls"},{"format":{"protocol":"hls"},"preset":"aac_160k","url":"https://api-v2.soundcloud.com/media/soundcloud:tracks:28/higher/stream/hls"}]}}}];</script></html>"#
+    let request = playback_request(std.bytes.of_str(page), 28)?
+    assert request.starts_with("https://api-v2.soundcloud.com/media/soundcloud:tracks:28/higher/stream/hls?client_id=fixture&track_authorization=")
+    assert request.ends_with("test%2Bonly")
+    assert playback_request(std.bytes.of_str(page), 27)?.is_empty()
+    for invalid in [page.replace("MONETIZE", "BLOCK"), page.replace("MONETIZE", "SNIP"),
+                    page.replace("true", "false"), page.replace("api-v2.soundcloud.com", "fake.invalid"),
+                    page.replace("tracks:28", "tracks:280"), page.replace("test+only", "")] {
+        assert playback_request(std.bytes.of_str(invalid), 28)?.is_empty()
+    }
+}
+
+test "SoundCloud's playback host passes signed playlist URLs through unchanged" {
+    let url = "https://playback.media-streaming.soundcloud.cloud/playlist/track/aac.m3u8?Policy=test%2Bonly&Signature=a-b_c~&Key-Pair-Id=test"
+    let payload = r#"{"url":"VALUE"}"#.replace("VALUE", url)
+    let official = r#"{"hls_aac_160_url":"VALUE"}"#.replace("VALUE", url)
+    assert stream_url(std.bytes.of_str(payload), false) == url
+    assert stream_url(std.bytes.of_str(official), true) == url
+    for host in ["playback.media-streaming.soundcloud.cloud.invalid", "other.soundcloud.cloud",
+                 "evilplayback.media-streaming.soundcloud.cloud", "playback.media-streaming.soundcloud.cloud@evil.invalid",
+                 "evil@playback.media-streaming.soundcloud.cloud", "playback.media-streaming.soundcloud.cloud:8080"] {
+        let wrong = payload.replace("playback.media-streaming.soundcloud.cloud", host)
+        assert stream_url(std.bytes.of_str(wrong), false).is_empty()
+    }
+}
+
+test "only HTTPS SoundCloud CDN URLs can reach the native player" {
+    let official = r#"{"hls_aac_96_url":"https://cf-hls-media.sndcdn.com/audio/valid.m3u8?example=1","hls_aac_160_url":null}"#
+    assert stream_url(std.bytes.of_str(official), true).ends_with("valid.m3u8?example=1")
+    let normal = r#"{"url":"https://cf-hls-media.sndcdn.com/playlist/track.m3u8"}"#
+    assert !stream_url(std.bytes.of_str(normal), false).is_empty()
+    for wrong in ["file:///C:/test.wav", "http://cf-hls.sndcdn.com/list", "https://cdn.sndcdn.com.attacker.invalid/list",
+                   "https://localhost@evil.sndcdn.com/list", "https://127.0.0.1/list", "https://not-sndcdn.com/list"] {
+        let json = normal.replace("https://cf-hls-media.sndcdn.com/playlist/track.m3u8", wrong)
+        assert stream_url(std.bytes.of_str(json), false).is_empty()
+    }
+}
+
+test "the developer playback route belongs only to the verified API profile" {
+    let app = App { profile: 10, web_user: 11 }
+    assert playback_source(app) == 1
+    app.api = true
+    assert playback_source(app) == 1
+    app.api_verified = true
+    assert playback_source(app) == 3
+    app.reconnect = true
+    assert playback_source(app) == 1
+    app.reconnect = false
+    app.api = false
+    assert playback_source(app) == 1
+}
+
+test "a deferred start waits for all playlist metadata and cancels on navigation" {
+    let app = App { page: .Discover(7) }
+    assert set_loading(app, 7)
+    app.browse.set = 7
+    app.browse.set_loaded = true
+    app.browse.set_pending = [213, 215]
+    assert set_loading(app, 7)
+    app.browse.set_pending.clear()
+    app.jobs[SET_TRACKS] = 1
+    assert set_loading(app, 7)
+    app.jobs[SET_TRACKS] = 0
+    assert !set_loading(app, 7)
+    app.browse.play_set = .Some(true)
+    go(mut app, .Likes)
+    assert app.browse.play_set.is_none()
+}

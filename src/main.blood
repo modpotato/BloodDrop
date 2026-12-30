@@ -1,0 +1,663 @@
+namespace blooddrop
+
+priv fn switch_page(mut app: App, page: Page) {
+    app.browse.play_set = .None
+    app.social.editor = false
+    app.sync.input = false
+    app.picker.input = false
+    app.upload.field = .None
+    if page is .Conversation(p) { open_thread(mut app, p) }
+    if page is .OwnSet(id) {
+        if app.sync.playlist != id {
+            app.sync.playlist = id
+            app.sync.playlist_tracks.clear()
+            app.sync.loaded[37] = false
+            app.sync.failed[37] = false
+            app.sync.cursors[37] = ""
+        }
+    }
+    app.editing_color = .None
+    app.menu = 0
+    app.scroll = 0
+    app.page = page
+    app.editing = page == .Search
+    app.browse.filtering = false
+    if filterable(page) && app.browse.filter_page != page {
+        app.browse.filter_page = page
+        app.browse.filter = Draft {}
+        if page is .Share(n) {
+            let at = if !app.standby && current(app) == n { app.prefs.position } else { 0 }
+            app.browse.share = TrackShare { at }
+        }
+        app.browse.order = 0
+    }
+    if page == .Queue { app.show_queue = false }
+    if !app.show_queue { app.qscroll = 0 }
+    if page is .Results(q, _) { app.query = app.browse.queries[q].term.clone() }
+    if page is .Search | .Results(_, _) { app.search_edit = Draft { text: app.query.clone(), caret: app.query.len() } }
+}
+
+priv fn public_page(mut app: App, site: i32) needs { Desktop } {
+    let base = "https://soundcloud.com"
+    let url = match site {
+        3 => "$base/pages/contact",
+        4 => "$base/terms-of-use",
+        5 => "$base/pages/copyright",
+        7 => "$base/you/apps",
+        _ => return
+    }
+    open_request(mut app, 10, url)
+}
+
+priv fn go(mut app: App, page: Page) {
+    if page == .Profile && valid_artist(app.home.handle) {
+        let handle = app.home.handle.clone()
+        let p = reserve_artist(mut app, handle)
+        go(mut app, .Creator(p, 0))
+        return
+    }
+    if app.page != page {
+        app.back.push(app.page)
+        app.back_scroll.push(app.scroll)
+        app.forward_scroll.clear()
+        app.forward.clear()
+    }
+    switch_page(mut app, page)
+}
+
+priv fn back_page(mut app: App) {
+    if (try app.back.pop()) is .Ok(p) {
+        app.forward.push(app.page)
+        app.forward_scroll.push(app.scroll)
+        switch_page(mut app, p)
+        app.scroll = app.back_scroll.pop() ?? 0
+    }
+}
+
+priv fn select_track(mut app: App, n: u64) needs { AudioHost } {
+    if !playable(app, n) { go(mut app, .Detail(n)); return }
+    if !app.standby && current(app) == n { toggle_play(mut app); return }
+    let section = if app.page == .Home {
+        if rows(app, .History).is_empty() { Page.Library } else { Page.History }
+    } else { app.page }
+    if section is .Detail(_) {
+        if app.prefs.queue.contains(app.songs[n].id) {
+            for i in 0..app.prefs.queue.len() {
+                if app.prefs.queue[i] == app.songs[n].id { jump(mut app, i); return }
+            }
+        }
+        start_list(mut app, [n], n)
+    } else {
+        let list = visible_rows(app, section)
+        if list.contains(n) { start_list(mut app, list, n) }
+        else { start_list(mut app, [n], n) }
+    }
+}
+
+priv fn execute(mut app: App, action: Action, wide: bool) needs { Desktop, AudioHost, std.sys.Fs } {
+    app.editing_color = .None
+    if !(action is .RemoveComment(_)) { app.detail.confirm_remove = 0 }
+    if app.social.op != 0 && (action is .Switch(_) | .Web(_) | .Offline | .ApiConnect) {
+        app.error = "Wait for SoundCloud to confirm your change."
+        return
+    }
+    if app.cloud.pending != 0 && (action is .Switch(_) | .ApiConnect | .Offline | .Web(_)) {
+        app.error = "Wait for the SoundCloud request to finish."
+        return
+    }
+    if (action is .ApiConnect | .Offline) && app.web_key != 0 {
+        if app.web_mode != 15 || Desktop.web_cancel() == 0 {
+            app.error = "Finish signing in before changing accounts or going offline."
+            return
+        }
+        app.web_key = 0
+        app.due = 0
+        app.sync.op = 0
+        app.sync.release = 0
+    }
+    if !(action is .WriteComment(_) | .ToggleTime(_) | .PostComment(_) | .Seek | .Volume | .Play | .Dismiss) { app.social.editor = false }
+    if !(action is .UploadField(_) | .Dismiss) { app.upload.field = .None }
+    if !(action is .SetName | .TogglePrivacy | .SubmitSet(_) | .Dismiss) { app.picker.input = false }
+    if !(action is .MessageEdit | .MessageSend | .Dismiss) { app.sync.input = false }
+    if !(action is .Like(_) | .Seek | .Volume | .Play) { app.editing = false }
+    if !(action is .Filter | .Dismiss | .Play | .Seek | .Volume) { app.browse.filtering = false }
+    let prior = app.menu
+    app.menu = 0
+    app.error = ""
+    match action {
+        .None | .Dismiss | .Seek | .Volume | .Scrub(_) | .Mark(_) | .QueueDrag(_) => {},
+        .CopyAt(n) => {
+            let link = app.songs[n].url.clone()
+            if current(app) == n && public_link(link) {
+                let stamp = time_label(app.prefs.position)
+                if Desktop.copy_link(std.sys.utf8_to_utf16_nul("$link#t=$stamp")) == 0 { app.error = "Could not access the clipboard." }
+                else { notify(mut app, "Track link copied at $stamp") }
+            }
+        },
+        .Timestamp(n, ms) => {
+            if private_song(app, n) && !playable(app, n) { mark_comment(mut app, n, ms) }
+            else { seek_song(mut app, n, ms) }
+        },
+        .CopyLink(n) => {
+            let url = app.songs[n].url.clone()
+            if public_link(url) {
+                app.detail.copied = Desktop.copy_link(std.sys.utf8_to_utf16_nul(url)) != 0
+                if !app.detail.copied { app.error = "Could not access the clipboard." }
+                else { notify(mut app, "Track link copied") }
+            }
+        },
+        .Expand => { app.detail.expanded = !app.detail.expanded },
+        .SortComments => request_discussion(mut app, !app.detail.oldest, false, app.client.clone()),
+        .RefreshComments => request_discussion(mut app, app.detail.oldest, false, app.client.clone()),
+        .Uploader => {
+            let handle = app.detail.artist.clone()
+            if !handle.is_empty() { public_artist(mut app, handle, false) }
+        },
+        .RetryDetail => { app.detail.id = 0 },
+        .Go(p) => go(mut app, p),
+        .Fetch(kind) => connect(mut app, kind),
+        .Web(mode) => {
+            if mode == 7 && app.api { activate(mut app, 0); go(mut app, .Accounts) }
+            else { web_open(mut app, mode) }
+        },
+        .Back => back_page(mut app),
+        .Forward => {
+            if (try app.forward.pop()) is .Ok(p) {
+                app.back.push(app.page)
+                app.back_scroll.push(app.scroll)
+                switch_page(mut app, p)
+                app.scroll = app.forward_scroll.pop() ?? 0
+            }
+        },
+        .Search => go(mut app, .Search),
+        .Artist(n) => show_uploader(mut app, n),
+        .Person(p) => go(mut app, .Creator(p, 0)),
+        .Follow(p) => change_follow(mut app, p),
+        .FollowCard(k) => {
+            let link = app.home.cards[k].url.clone()
+            if !card_link(link) || link.contains("/sets/") { return }
+            if account_required(mut app) { return }
+            let p = reserve_artist(mut app, link[23..link.len()].clone())
+            if app.browse.people[p].id == 0 { go(mut app, .Creator(p, 0)) }
+            else { change_follow(mut app, p) }
+        },
+        .CopyArtist(p) => {
+            let link = "https://soundcloud.com/${app.browse.people[p].handle}"
+            if Desktop.copy_link(std.sys.utf8_to_utf16_nul(link)) != 0 { notify(mut app, "Profile link copied") }
+        },
+        .CopySet(k) => {
+            let link = app.home.cards[k].url
+            if card_link(link) && Desktop.copy_link(std.sys.utf8_to_utf16_nul(link)) != 0 { notify(mut app, "Playlist link copied") }
+            else { app.error = "Could not copy the playlist link." }
+        },
+        .EmptyQueue => {
+            while app.prefs.queue.len() > app.prefs.cursor + 1 { let _ = app.prefs.queue.pop() ?? 0 }
+            app.original.clear()
+            app.qscroll = 0
+            notify(mut app, "Cleared upcoming tracks")
+        },
+        .ArtistBio(p) => { app.browse.people[p].expanded = !app.browse.people[p].expanded },
+        .React(cid) => change_reaction(mut app, cid, false),
+        .AskRemove(cid) => { app.detail.confirm_remove = cid },
+        .RemoveComment(cid) => {
+            if app.detail.confirm_remove == cid {
+                app.detail.confirm_remove = 0
+                change_reaction(mut app, cid, true)
+            }
+        },
+        .Reply(i) => {
+            if app.page is .Detail(n) { mention_listener(mut app, n, i) }
+        },
+        .CommentAuthor(i) => {
+            if i < app.detail.comments.len() {
+                let handle = app.detail.comments[i].handle.clone()
+                show_artist(mut app, handle, 0)
+            }
+        },
+        .MoreResults => {
+            if app.page == .Likes && app.web_user != 0 { read_account(mut app, 22, true) }
+            else { app.browse.more = true }
+        },
+        .Read(topic, more) => read_account(mut app, topic, more),
+        .MyTracks => {
+            let handle = app.home.handle.clone()
+            if valid_artist(handle) { show_artist(mut app, handle, 2) } else { go(mut app, .Files) }
+        },
+        .MessageLink(thread, note) => open_note(mut app, thread, note),
+        .ShareTime => { app.browse.share.timed = !app.browse.share.timed },
+        .FindRecipient => find_recipient(mut app),
+        .ShareWith(p) => share_with(mut app, p),
+        .CopyShare => {
+            let link = shared_link(app)
+            if !link.is_empty() && Desktop.copy_link(std.sys.utf8_to_utf16_nul(link)) != 0 { notify(mut app, "Track link copied") }
+            else { app.error = "Could not copy the track link." }
+        },
+        .MessageEdit => { app.sync.input = true },
+        .MessageSend => send_note(mut app),
+        .PickSet(n) => pick_set(mut app, n),
+        .ChooseUpload => select_upload(mut app),
+        .UploadField(i) => { if app.social.op != PUBLISH { app.upload.field = .Some(i) } },
+        .DiscardUpload => { if app.social.op != PUBLISH { Desktop.discard_upload(); app.upload = UploadDraft {} } },
+        .UploadPrivacy => { if app.social.op != PUBLISH { app.upload.hidden = !app.upload.hidden } },
+        .Publish => publish_track(mut app),
+        .SetName => { app.picker.input = true },
+        .SubmitSet(id) => submit_set(mut app, id),
+        .TogglePrivacy => { app.picker.hidden = !app.picker.hidden },
+        .SaveSet(k) => set_action(mut app, k, false),
+        .RepostSet(k) => set_action(mut app, k, true),
+        .RetryBrowse => retry_browse(mut app),
+        .SearchFocus => { app.editing = true; app.search_edit = Draft { text: app.query.clone(), caret: app.query.len() } },
+        .SearchSubmit => open_search(mut app),
+        .Filter => { app.browse.filtering = true; app.scroll = 0 },
+        .ClearFilter => { app.browse.filter = Draft {}; app.scroll = 0 },
+        .PlayAll(p, mix) => play_collection(mut app, p, mix),
+        .CancelSet => { app.browse.play_set = .None },
+
+        .Order => { app.browse.order = (app.browse.order + 1) % 4; app.scroll = 0 },
+        .Grid => { app.browse.grid = !app.browse.grid; app.scroll = 0 },
+        .Clear => { app.query = ""; go(mut app, .Search) },
+        .System(id) => Desktop.action(id),
+        .Menu(which) => { if prior != which { app.menu = which } },
+        .Site(id) => public_page(mut app, id),
+        .Visit(k) => {
+            let link = app.home.cards[k].url.clone()
+            if card_link(link) && !link.contains("/sets/") { show_artist(mut app, link[23..link.len()].clone(), 0) }
+            else if card_link(link) { go(mut app, .Discover(k)) }
+        },
+        .Cycle { shelf, count, step } => { app.offsets[shelf] = (app.offsets[shelf] + step) % count },
+        .Wave => { app.wave = !app.wave },
+        .Glass => { app.glass = !app.glass },
+        .Theme(edit) => {
+            theme_edit(mut app, edit) catch { std.sys.IoError { .. } => { app.error = "Could not save the theme file." } }
+        },
+        .Offline => {
+            app.offline = !app.offline
+            if app.offline && app.due > 0 { finish_web(mut app) }
+            if !app.offline { auto_sync(mut app) }
+            if can_stream(app.songs[current(app)]) || app.songs[current(app)].private_upload {
+                app.prefs.position = 0
+                load_track(mut app, false)
+            }
+        },
+        .Switch(key) => {
+            if Desktop.web_cancel() == 0 { app.error = "SoundCloud is starting. Try again shortly."; return }
+            app.web_key = 0
+            app.due = 0
+            app.deferred.clear()
+            activate(mut app, key)
+            if app.profile == key { auto_sync(mut app) }
+        },
+        .PlayPage(page) => play_collection(mut app, page, false),
+
+        .Select(n) => select_track(mut app, n),
+        .Like(n) => press_like(mut app, n),
+        .ApiConnect => connect(mut app, 5),
+        .WriteComment(n) => focus_comment(mut app, n, false),
+        .ToggleTime(n) => focus_comment(mut app, n, true),
+        .PostComment(n) => submit_comment(mut app, n),
+        .MoreLikes => {
+            app.browse.client_failed = false
+            app.sync.lookup.requested = true
+            load_likes(mut app)
+        },
+        .MoreComments => request_discussion(mut app, app.detail.oldest, true, app.client.clone()),
+        .Repost(n) => {
+            let id = app.songs[n].id
+            let op = if app.home.reposts.contains(id) { UNREPOST } else { REPOST }
+            let _ = submit_change(mut app, op, id)
+        },
+        .TrackMenu(n) => { app.menu_song = n; app.menu = 3 },
+        .PlayNext(n) => {
+            if !playable(app, n) { app.error = queue_error(app); return }
+            if app.standby {
+                enqueue(mut app, n)
+                notify(mut app, "Added to queue")
+                return
+            }
+            if n == current(app) { notify(mut app, "Already playing"); return }
+            let id = app.songs[n].id
+            let next = app.prefs.cursor + 1
+            for i in 0..app.prefs.queue.len() {
+                if app.prefs.queue[i] == id {
+                    let _ = app.prefs.queue.try_remove(i)
+                    if i < app.prefs.cursor { app.prefs.cursor -= 1; next -= 1 }
+                    break
+                }
+            }
+            app.prefs.queue.push(id)
+            let i = app.prefs.queue.len() - 1
+            while i > next { app.prefs.queue[i] = app.prefs.queue[i - 1]; i -= 1 }
+            app.prefs.queue[next] = id
+            app.original.clear()
+            notify(mut app, "Playing next")
+        },
+        .QueueAdd(n) => {
+            if !playable(app, n) { app.error = queue_error(app); return }
+            let duplicate = !app.standby && app.prefs.queue.contains(app.songs[n].id)
+            enqueue(mut app, n)
+            if wide && app.page != .Queue { app.show_queue = true }
+            if duplicate || !wide { notify(mut app, if duplicate { "Already in queue" } else { "Added to queue" }) }
+            app.qscroll = 0
+        },
+        .QueueRemove(i) => {
+            if i > app.prefs.cursor {
+                let _ = app.prefs.queue.try_remove(i)
+                app.original = []
+            }
+        },
+        .ShowQueue => {
+            app.qscroll = 0
+            if app.page == .Queue { back_page(mut app) }
+            else if wide { app.show_queue = !app.show_queue }
+            else { go(mut app, .Queue) }
+        },
+        .Jump(i) => jump(mut app, i),
+        .Play => toggle_play(mut app),
+        .Prev => step(mut app, false, false),
+        .Next => step(mut app, true, false),
+        .Mute => {
+            app.muted = !app.muted
+            apply_volume(app)
+        },
+        .Shuffle => shuffle(mut app, std.perf.now_ns()),
+        .Repeat => { app.prefs.repeat = (app.prefs.repeat + 1) % 3 }
+    }
+}
+
+priv fn keyboard(mut app: App, key: i32, ctrl: bool) needs { Desktop, AudioHost, std.sys.Fs } {
+    if key == 27 && app.detail.confirm_remove != 0 { app.detail.confirm_remove = 0; return }
+    if app.upload.field is .Some(i) {
+        if key == 27 { app.upload.field = .None }
+        else if key == 13 || key == 9 { app.upload.field = if i < 2 { .Some(i + 1) } else { .None } }
+        else { draft_key(mut app.upload.inputs[i], key, ctrl) }
+        return
+    }
+    if app.picker.input {
+        if key == 27 { app.picker.input = false }
+        else if key == 13 { submit_set(mut app, 0) }
+        else { draft_key(mut app.picker.draft, key, ctrl) }
+        return
+    }
+    if app.sync.input {
+        if key == 27 { app.sync.input = false }
+        else if key == 13 { send_note(mut app) }
+        else { draft_key(mut app.sync.draft, key, ctrl) }
+        return
+    }
+    if app.social.editor { comment_key(mut app, key, ctrl); return }
+    if ctrl && key == 188 { go(mut app, .Appearance); return }
+    if app.editing_color is .Some(i) {
+        if key == 27 { app.editing_color = .None }
+        if ctrl && key == 86 { Desktop.action(8) }
+        if key == 8 && !app.hex_input.is_empty() {
+            app.hex_input = app.hex_input[0..app.hex_input.len() - 1].clone()
+        }
+        if key == 13 {
+            if hex_value(app.hex_input) is .Some(value) {
+                execute(mut app, .Theme(.Apply(i, value)), false)
+            } else { app.error = "Enter a six-digit hex color, such as FF2548." }
+        }
+        return
+    }
+    if ctrl && key == 70 && filterable(app.page) {
+        app.browse.filtering = true
+        app.browse.filter.select_all = true
+        app.scroll = 0
+        return
+    }
+    if app.browse.filtering && (!ctrl || key == 65 || key == 67 || key == 86 || key == 88) {
+        if key == 27 { app.browse.filter = Draft {}; app.browse.filtering = false }
+        else if key == 13 && app.page is .Share(_) { find_recipient(mut app) }
+        else if key == 13 || key == 9 { app.browse.filtering = false; app.browse.filter.select_all = false }
+        else { draft_key(mut app.browse.filter, key, ctrl) }
+        app.scroll = 0
+        return
+    }
+    if ctrl && (key == 75 || key == 70) { go(mut app, .Search); app.search_edit.select_all = true; return }
+    if ctrl && key == 79 { Desktop.action(4); return }
+    if ctrl && key == 76 { go(mut app, .Likes); return }
+    if ctrl && key == 81 { go(mut app, .Queue); return }
+    if ctrl && key == 72 { go(mut app, .History); return }
+    if ctrl && key == 191 { go(mut app, .Keys); return }
+    if key == 27 {
+        if app.menu != 0 { app.menu = 0; return }
+        if app.page == .Search { app.query = "" }
+        back_page(mut app)
+        return
+    }
+    if app.editing {
+        if key != 13 {
+            draft_key(mut app.search_edit, key, ctrl)
+            app.query = app.search_edit.text.clone()
+            app.scroll = 0
+            return
+        }
+        if key == 13 {
+            if app.query.trim().is_empty() { return }
+            if !app.offline { open_search(mut app) }
+            else {
+                let list = rows(app, .Search)
+                if !list.is_empty() { select_track(mut app, list[0]) }
+            }
+            app.editing = false
+        }
+        return
+    }
+    match key {
+        32 | 179 => toggle_play(mut app),
+        176 => step(mut app, true, false),
+        177 => step(mut app, false, false),
+        37 => {
+            let pos = app.prefs.position
+            if ctrl { step(mut app, false, false) }
+            else { seek(mut app, if pos < 5000 { 0 } else { pos - 5000 }) }
+        },
+        39 => {
+            let next = app.prefs.position + 5000
+            if ctrl { step(mut app, true, false) } else { seek(mut app, next) }
+        },
+        38 => { let v = app.prefs.volume + 5; volume(mut app, v) },
+        40 => { let v = app.prefs.volume; volume(mut app, if v < 5 { 0 } else { v - 5 }) },
+        8 => back_page(mut app),
+        _ => {}
+    }
+}
+
+priv fn seek_song(mut app: App, n: u64, pos: u64) needs { AudioHost } {
+    if !playable(app, n) { return }
+    if app.standby || current(app) != n { select_track(mut app, n) }
+    seek(mut app, pos)
+}
+
+priv fn slide_value(mut app: App, r: Hit, x: i32) needs { AudioHost } {
+    if r.action is .Scrub(n) {
+        let length = if !app.standby && current(app) == n && app.length > 0 { app.length } else { app.songs[n].duration }
+        seek_song(mut app, n, fraction(r, x, length))
+    }
+    if r.action == .Volume { volume(mut app, fraction(r, x, 100)) }
+    if r.action == .Seek {
+        let length = app.length
+        seek(mut app, fraction(r, x, length))
+    }
+}
+
+priv fn input(mut app: App, mut c: Canvas, event: i32, a: i32, b: i32) -> bool needs { Desktop, AudioHost, std.sys.Fs } {
+    if event == 8 { return false }
+    if event >= 2 && event <= 4 {
+        let old = target(c)
+        let old_x = c.mx
+        let old_y = c.my
+        c.mx = a
+        c.my = b
+        let now = target(c)
+        if event == 2 {
+            if c.pressed.action is .QueueDrag(_) { return true }
+            if c.pressed.action is .Volume | .Seek | .Scrub(_) { slide_value(mut app, c.pressed, a); return true }
+            if old.action == now.action && now.action != .Seek && !(now.action is .Scrub(_) | .Mark(_)) { return false }
+            if redraw_hover(c, app, old_x, old_y, old.action, now.action) { return false }
+        } else if event == 3 {
+            c.pressed = now
+            slide_value(mut app, now, a)
+            return now.action is .Volume | .Seek | .Scrub(_) | .QueueDrag(_)
+        } else {
+            if c.pressed.action is .QueueDrag(from) { drop_queue(mut app, c, from) }
+            else if c.pressed.action == now.action && now.action is .Mark(n) {
+                let at = fraction(now, a, app.songs[n].duration)
+                mark_comment(mut app, n, at)
+            } else if c.pressed.action == now.action {
+                if now.action is .TrackMenu(_) { c.anchor_x = a; c.anchor_y = b }
+                execute(mut app, now.action, c.w >= 1100 && app.style.values[10] != 0)
+            }
+            c.pressed = Hit {}
+        }
+    } else if event == 5 {
+        app.menu = 0
+        if c.mx >= c.w - c.rail {
+            app.qscroll = std.num.clamp(app.qscroll - a * 2 / 3, 0, c.max_queue)
+        } else { app.scroll = std.num.clamp(app.scroll - a * 2 / 3, 0, c.max_scroll) }
+    } else if event == 6 {
+        if b == 0 && (app.social.editor || app.sync.input || app.picker.input || app.upload.field.is_some() || app.editing || app.browse.filtering || app.editing_color.is_some()) &&
+            a != 8 && a != 9 && a != 13 && a != 27 && a != 35 && a != 36 && a != 37 && a != 39 && a != 46 { return false }
+        keyboard(mut app, a, b != 0)
+    }
+    else if event == 7 && app.social.editor && b == 0 {
+        type_comment(mut app.social.draft, a.to_u32())
+    }
+    else if event == 7 && app.upload.field.is_some() && b == 0 {
+        let i = app.upload.field ?? 0
+        if i == 2 || app.upload.inputs[i].select_all || text_count(app.upload.inputs[i].text) < 100 {
+            type_comment(mut app.upload.inputs[i], a.to_u32())
+        }
+    }
+    else if event == 7 && app.picker.input && b == 0 {
+        if text_count(app.picker.draft.text) < 100 || app.picker.draft.select_all { type_comment(mut app.picker.draft, a.to_u32()) }
+    }
+    else if event == 7 && app.sync.input && b == 0 {
+        type_comment(mut app.sync.draft, a.to_u32())
+    }
+    else if event == 7 && app.editing_color.is_some() && b == 0 {
+        if app.hex_input.len() < 6 && (a >= 48 && a <= 57 || a >= 65 && a <= 70 || a >= 97 && a <= 102) {
+            if std.text.Char.check(a.to_u32()) is .Some(ch) { std.text.push_char(mut app.hex_input, ch) }
+        }
+    }
+    else if event == 7 && app.browse.filtering && b == 0 {
+        type_comment(mut app.browse.filter, a.to_u32())
+        app.scroll = 0
+    }
+    else if event == 7 && app.editing && b == 0 {
+        if app.query.len() < 510 || app.search_edit.select_all {
+            type_comment(mut app.search_edit, a.to_u32())
+            app.query = app.search_edit.text.clone()
+        }
+        app.scroll = 0
+    } else if event == 7 { return false }
+    else if event == 10 {
+        c.mx = a
+        c.my = b
+        let item = target(c)
+        app.menu = 0
+        if context_track(app, item.action) is .Some(n) {
+            c.anchor_x = a
+            c.anchor_y = b
+            execute(mut app, .TrackMenu(n), c.rail > 0)
+        }
+    }
+    else if event == 11 {
+        c.pressed = Hit {}
+        execute(mut app, if a < 0 { .Back } else { .Forward }, c.rail > 0)
+    }
+    else if event == 9 {
+        let buf: Vec<u16> = Vec.filled(32768, 0)
+        let len = Desktop.file(mut buf, 32768)
+        if len > 0 {
+            let path = std.sys.utf16_slice_to_utf8(buf[0..len.to_u64()]) ?? ""
+            add_file(mut app, path)
+            go(mut app, .Files)
+        }
+    }
+    true
+}
+
+pub fn main() -> u8 {
+    provide { Desktop, AudioHost, std.sys.Host } {
+        if Desktop.open() == 0 { return 1 }
+        Desktop.start()
+        let app = restore()
+        let canvas = Canvas {}
+        load_track(mut app, false)
+        auto_sync(mut app)
+        let a: i32 = 0
+        let b: i32 = 0
+        let w: i32 = 0
+        let h: i32 = 0
+        let last = std.perf.now_ns()
+        loop {
+            let delay: i32 = if app.playing || app.buffering { 66 }
+                else if app.cloud.pending != 0 || app.streaming || app.due > 0 ||
+                    app.social.op != 0 || app.flash_until > 0 { 150 } else if app.sync.release > 0 { 2500 } else { -1 }
+            let ev = Desktop.poll(mut a, mut b, mut w, mut h, delay)
+            if ev == 0 { break }
+            canvas.w = w
+            canvas.h = h
+            let refresh = input(mut app, mut canvas, ev, a, b)
+            if ev == 7 && b == 0 {
+                let count: i32 = 0
+                while count < 4096 && Desktop.more_char(mut a) != 0 {
+                    if input(mut app, mut canvas, ev, a, 0) { refresh = true }
+                    count += 1
+                }
+                if refresh && redraw_composer(canvas, app) { refresh = false }
+            }
+            if Desktop.web_pending() > 0 {
+                for _ in 0..8i32 {
+                    if Desktop.web_pending() <= 0 { break }
+                    web_receive(mut app)
+                }
+                refresh = true
+            }
+            if catalog_tick(mut app) { refresh = true }
+            if app.cloud.pending != 0 && finish_request(mut app) { refresh = true }
+            if app.social.op == PUBLISH && (!app.api || app.cloud.pending == 7) {
+                let progress = if app.api { Desktop.upload_progress() } else { Desktop.site_progress(app.profile, app.web_user) }
+                if app.upload.progress != progress { app.upload.progress = progress; refresh = true }
+            }
+            let now = std.perf.now_ns()
+            if social_tick(mut app, now) { refresh = true }
+            if sync_tick(mut app, now) { refresh = true }
+            if app.web_mode != 15 && app.due > 0 && now >= app.due { advance_web(mut app); refresh = true }
+            if (app.playing || app.streaming) && (ev == 8 || now - last >= 66000000) {
+                let playing = app.playing
+                let buffered = app.buffering
+                let recorded = app.recorded
+                let cursor = app.prefs.cursor
+                let pos = app.prefs.position
+                let duration = app.length
+                tick(mut app)
+                refresh = refresh || playing != app.playing || buffered != app.buffering ||
+                    recorded != app.recorded || cursor != app.prefs.cursor
+                if !refresh && (pos != app.prefs.position || duration != app.length) {
+                    refresh = !redraw_player(canvas, app, pos)
+                }
+                last = now
+            }
+            if refresh && w > 0 && h > 0 {
+                draw(mut canvas, app)
+                if app.scroll > canvas.max_scroll || app.qscroll > canvas.max_queue {
+                    app.scroll = std.num.min(app.scroll, canvas.max_scroll)
+                    app.qscroll = std.num.min(app.qscroll, canvas.max_queue)
+                    draw(mut canvas, app)
+                }
+                request_visible_media(mut app, canvas)
+                let over = target(canvas).action
+                Desktop.action(if over is .QueueDrag(_) { 9 } else if over == .None { 5 } else if over is .Search | .SearchFocus | .Filter | .WriteComment(_) | .MessageEdit | .SetName | .UploadField(_) { 7 } else { 6 })
+            }
+        }
+        if app.playing && !app.streaming { app.prefs.position = audio_position() }
+        AudioHost.cancel()
+        AudioHost.shutdown()
+        Desktop.web_close()
+        audio_stop()
+        save(app) catch { std.sys.IoError { .. } => { return 2 } }
+        0
+    }
+}

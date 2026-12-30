@@ -1,0 +1,662 @@
+namespace blooddrop
+
+// Navigation uses stable indices, never pointers into the currently visible
+// search or a mutable global artist name. Back/Forward can recover each tab.
+priv const ARTIST_META: u64 = 7
+priv const ARTIST_LIST: u64 = 8
+priv const ARTIST_PEOPLE: u64 = 9
+priv const ARTIST_LIKES: u64 = 10
+priv const QUERY_LIST: u64 = 11
+priv const PUBLIC_CLIENT: u64 = 12
+priv const SET_META: u64 = 13
+priv const SET_TRACKS: u64 = 14
+priv const TRACK_METADATA: u64 = 15
+priv const ARTIST_REPOSTS: u64 = 16
+priv const SMALL_WAVE: u64 = 17
+priv const WAVE_LIMIT: u64 = 21
+priv const PICKS: u64 = 21
+priv const LINK_TRACK: u64 = 22
+
+priv struct ProfileComment {
+    id: u64, song: u64, body: str, created: str, at: Option<u64>
+}
+
+priv struct Listing {
+    songs: Vec<u64> = []
+    people: Vec<u64> = []
+    sets: Vec<u64> = []
+    comments: Vec<ProfileComment> = []
+    loaded: bool = false
+    failed: bool = false
+    next: str = ""
+}
+
+priv struct Creator {
+    handle: str
+    name: str = ""
+    id: u64 = 0
+    avatar: str = ""
+    banner: str = ""
+    bio: str = ""
+    location: str = ""
+    full_name: str = ""
+    verified: bool = false
+    followers: u64 = 0
+    following: u64 = 0
+    tracks: u64 = 0
+    likes: u64 = 0
+    playlists: u64 = 0
+    loaded: bool = false
+    failed: bool = false
+    expanded: bool = false
+    tabs: Vec<Listing> = Vec.filled(10, Listing {})
+}
+
+priv struct Query { term: str, tabs: Vec<Listing> = Vec.filled(5, Listing {}) }
+
+@derive(Copy, Eq)
+priv struct Route { key: u64 = 0, tab: u64 = 0 }
+
+priv struct Browse {
+    people: Vec<Creator> = []
+    queries: Vec<Query> = []
+    route: Vec<Route> = Vec.filled(32, Route {})
+    client_failed: bool = false
+    more: bool = false
+    grid: bool = false
+    order: u64 = 0
+    share: TrackShare = TrackShare {}
+    filter_page: Page = .Home
+    filter: Draft = Draft {}
+    filtering: bool = false
+    waves: Vec<u64> = []
+    set: u64 = std.u64.MAX
+    set_failed: bool = false
+    set_loaded: bool = false
+    play_set: Option<bool> = .None
+    set_pending: Vec<u64> = []
+    lookup_tracks: Vec<u64> = []
+    featured: bool = false
+    picks_failed: bool = false
+    set_blurb: str = ""
+    set_user: Option<u64> = .None
+    set_date: str = ""
+    set_wait: u64 = 0
+    requested_link: str = ""
+}
+
+priv fn track_handle(t: Track) -> str {
+    if !public_link(t.url) { return "" }
+    let parts = t.url.split("/")
+    parts[3].clone()
+}
+
+priv fn valid_artist(handle: str) -> bool {
+    !handle.is_empty() && handle.len() <= 160 && public_link("https://soundcloud.com/$handle/tracks")
+}
+
+priv fn person_index(app: App, handle: str) -> Option<u64> {
+    for i in 0..app.browse.people.len() {
+        if app.browse.people[i].handle == handle { return .Some(i) }
+    }
+    .None
+}
+
+priv fn reserve_artist(mut app: App, handle: str) -> u64 {
+    if person_index(app, handle) is .Some(p) { return p }
+    let p = app.browse.people.len()
+    let creator = Creator { handle: handle.clone(), name: "@$handle" }
+    if handle == app.home.handle {
+        creator.name = account_name(app)
+        creator.id = app.web_user
+        creator.avatar = avatar(app)
+    }
+    for card in app.home.cards {
+        if card.url == "https://soundcloud.com/$handle" {
+            creator.name = card.title.clone()
+            if !card.artwork.is_empty() { creator.avatar = card.artwork.clone() }
+            if card.source > 0 { creator.id = card.source }
+            creator.verified = card.verified
+            creator.tracks = card.uploads
+            creator.followers = card.followers
+            break
+        }
+    }
+    for t in app.songs {
+        if !t.url.starts_with("https://soundcloud.com/$handle/") { continue }
+        if !t.artist.is_empty() { creator.name = t.artist.clone() }
+        if !t.portrait.is_empty() { creator.avatar = t.portrait.clone() }
+        if t.uploader > 0 { creator.id = t.uploader }
+        break
+    }
+    app.browse.people.push(move creator)
+    p
+}
+
+priv fn show_artist(mut app: App, handle: str, tab: u64) {
+    if !valid_artist(handle) { app.error = "This artist has no public profile."; return }
+    let p = reserve_artist(mut app, handle)
+    go(mut app, .Creator(p, tab))
+}
+
+priv fn show_uploader(mut app: App, n: u64) {
+    let handle = track_handle(app.songs[n])
+    if valid_artist(handle) { show_artist(mut app, handle, 0) }
+    else if app.songs[n].id >= FILE_BASE { go(mut app, .Files) }
+    else { go(mut app, .Home) }
+}
+
+priv fn add_person(mut app: App, user: std.json.Cursor, complete: bool) -> Option<u64> {
+    let handle = user.str_or("permalink", "") ?? ""
+    let id = resource_id(user, "users")
+    if !valid_artist(handle) || id == 0 { return .None }
+    let index = reserve_artist(mut app, handle)
+    let a = std.mem.replace(mut app.browse.people[index], Creator { handle: "" })
+    if a.id != 0 && a.id != id { app.browse.people[index] = move a; return .None }
+    let name = (user.str_or("username", "") ?? "").replace("⠀", "").trim()
+    a.id = id
+    a.name = if name.is_empty() { "@$handle" } else { name.clone() }
+    let face = artwork(user)
+    if !face.is_empty() { a.avatar = face.clone() }
+    a.followers = user.u64_or("followers_count", a.followers) ?? a.followers
+    a.following = user.u64_or("followings_count", a.following) ?? a.following
+    a.tracks = user.u64_or("track_count", a.tracks) ?? a.tracks
+    a.likes = user.u64_or("likes_count", a.likes) ?? a.likes
+    a.playlists = user.u64_or("playlist_count", a.playlists) ?? a.playlists
+    a.verified = user.bool_or("verified", a.verified) ?? a.verified
+    if complete || !a.loaded {
+        a.bio = (user.str_or("description", "") ?? "").trim()
+        a.full_name = (user.str_or("full_name", "") ?? "").trim()
+        a.location = (user.str_or("city", "") ?? "").trim()
+        let country = user.str_or("country_code", "") ?? ""
+        if country.len() == 2 {
+            if !a.location.is_empty() { a.location.push(", ") }
+            a.location.push(country)
+        }
+        if (try user.field("visuals")) is .Ok(visuals) {
+            if (try visuals.field("visuals")) is .Ok(images) {
+                let pictures = images
+                if (pictures.next_elem() ?? .None) is .Some(item) {
+                    let url = artwork_url(item.str_or("visual_url", "") ?? "")
+                    if url.starts_with("https://i1.sndcdn.com/visuals-") { a.banner = move url }
+                }
+            }
+        }
+    }
+    if complete { a.loaded = true; a.failed = false }
+    app.browse.people[index] = move a
+    .Some(index)
+}
+
+priv fn artist_card(a: Creator) -> Card {
+    Card { group: "following", title: a.name.clone(), caption: a.location.clone(), url: "https://soundcloud.com/${a.handle}",
+        image: 0, ids: [], artwork: artwork_url(a.avatar), source: a.id, followers: a.followers, uploads: a.tracks, verified: a.verified }
+}
+
+priv fn followed(app: App, handle: str) -> bool {
+    if person_index(app, handle) is .Some(p) {
+        let id = app.browse.people[p].id
+        if id != 0 && (app.sync.loaded[30] || app.home.following_ids.contains(id)) { return app.home.following_ids.contains(id) }
+    }
+    let link = "https://soundcloud.com/$handle"
+    for c in app.home.cards { if c.group == "following" && c.url == link { return true } }
+    false
+}
+
+priv fn change_follow(mut app: App, p: u64) needs { Desktop } {
+    if p >= app.browse.people.len() { return }
+    let person = artist_card(app.browse.people[p])
+    if person.source == 0 || person.source == app.web_user { return }
+    let op = if followed(app, app.browse.people[p].handle) { UNFOLLOW } else { FOLLOW }
+    if submit_change(mut app, op, person.source) { app.social.person = .Some(move person) }
+}
+
+priv fn creator_rows(app: App, p: u64, tab: u64) -> Vec<u64> {
+    let a = app.browse.people[p]
+    let section = if tab == 0 { 2u64 } else { tab }
+    let list = a.tabs[section].songs.clone()
+    if tab == 0 {
+        for n in a.tabs[5].songs { if !list.contains(n) { list.push(n) } }
+    }
+    if list.is_empty() && tab <= 2 && (!a.tabs[section].loaded || a.tabs[section].failed || app.offline) {
+        let prefix = "https://soundcloud.com/${a.handle}/"
+        for i in 0..app.songs.len() { if app.songs[i].url.starts_with(prefix) { list.push(i) } }
+    }
+    move list
+}
+
+priv fn catalog_song(mut app: App, move t: Track) -> u64 {
+    let n = index_of(app, t.id) ?? app.songs.len()
+    if n == app.songs.len() {
+        t.transient = true
+        app.songs.push(move t)
+    } else {
+        app.songs[n].artist = move t.artist
+        app.songs[n].title = move t.title
+        if !t.cover.is_empty() && (app.songs[n].cover.is_empty() || app.songs[n].cover.starts_with("https://")) {
+            app.songs[n].cover = move t.cover
+        }
+        if !t.portrait.is_empty() { app.songs[n].portrait = move t.portrait }
+        if !t.wave_url.is_empty() { app.songs[n].wave_url = move t.wave_url }
+        if t.uploader > 0 { app.songs[n].uploader = t.uploader }
+        if !t.genre.is_empty() { app.songs[n].genre = move t.genre }
+        if !t.created.is_empty() { app.songs[n].created = move t.created }
+        if t.stats.is_some() && app.detail.id != t.id { app.songs[n].stats = t.stats }
+        if t.duration > 0 { app.songs[n].duration = t.duration }
+    }
+    n
+}
+
+priv fn catalog_set(mut app: App, move card: Card) -> u64 {
+    for i in 0..app.home.cards.len() {
+        if app.home.cards[i].url == card.url {
+            if app.home.cards[i].ids.len() < card.ids.len() { app.home.cards[i].ids = move card.ids }
+            return i
+        }
+    }
+    let i = app.home.cards.len()
+    app.home.cards.push(move card)
+    i
+}
+
+// Rebuild every pagination URL from the original route and an opaque
+// offset/cursor. A next_href can never choose a host, path or client ID.
+priv fn continuation(link: str) -> str {
+    if !link.starts_with("https://api-v2.soundcloud.com/") { return "" }
+    cursor_param(link)
+}
+
+priv fn cursor_param(link: str) -> str {
+    if link.len() > 2048 { return "" }
+    let parts = link.split("?")
+    if parts.len() != 2 { return "" }
+    for pair in parts[1].split("&") {
+        if !(pair.starts_with("offset=") || pair.starts_with("cursor=")) || pair.len() > 512 || pair.len() <= 7 { continue }
+        let valid = for c in pair[7..pair.len()].chars() {
+            if !(c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 ||
+                c == 37 || c == 43 || c == 45 || c == 46 || c == 58 || c == 61 || c == 95 || c == 126) { break false }
+        } else { true }
+        if valid { return "&$pair" }
+    }
+    ""
+}
+
+priv fn add_listing(mut app: App, mut list: Listing, data: [u8]) -> bool {
+    let root = std.json.Cursor.new(data)
+    let collection = root.field("collection") ?? root
+    let next = continuation(root.str_or("next_href", "") ?? "")
+    let count: u64 = 0
+    while count < 100 {
+        let .Ok(entry) = try collection.next_elem() else { return false }
+        let .Some(row) = entry else { break }
+        count += 1
+        let item = row.field("track") ?? (row.field("playlist") ?? (row.field("origin") ?? row))
+        let kind = item.str_or("kind", "") ?? ""
+        if kind == "user" {
+            if add_person(mut app, item, false) is .Some(p) {
+                if !list.people.contains(p) { list.people.push(p) }
+            }
+        } else if kind == "playlist" || kind == "system-playlist" {
+            if (web_card(item, "catalog") ?? .None) is .Some(card) {
+                let index = catalog_set(mut app, card.clone())
+                if !list.sets.contains(index) { list.sets.push(index) }
+            }
+        } else if (remote_track(item, false) ?? .None) is .Some(t) {
+            let index = catalog_song(mut app, t.clone())
+            if !list.songs.contains(index) { list.songs.push(index) }
+        }
+    }
+    list.next = if count == 0 || list.next == next { "" } else { next.clone() }
+    list.loaded = true
+    list.failed = false
+    true
+}
+
+// The same song can occur more than once in a person's discussion history.
+// Keep the comment order independent of the deduplicated play queue.
+priv fn add_profile_comments(mut app: App, mut list: Listing, data: [u8], owner: u64) -> bool {
+    let root = std.json.Cursor.new(data)
+    let collection = root.field("collection") ?? root
+    let next = continuation(root.str_or("next_href", "") ?? "")
+    let seen: Set<u64> = Set.new()
+    for row in list.comments { let _ = seen.insert(row.id) }
+    let count: u64 = 0
+    while count < 100 {
+        let .Ok(row) = try collection.next_elem() else { return false }
+        let .Some(item) = row else { break }
+        count += 1
+        if (item.u64_or("user_id", 0) ?? 0) != owner || owner == 0 { continue }
+        let id = resource_id(item, "comments")
+        let body = (item.str_or("body", "") ?? "").trim()
+        if id == 0 || body.is_empty() || seen.contains(id) { continue }
+        let .Ok(track) = try item.field("track") else { continue }
+        let .Some(t) = remote_track(track, false) ?? .None else { continue }
+        if t.id != (item.u64_or("track_id", 0) ?? 0) { continue }
+        let pos = item.u64_or("timestamp", std.u64.MAX) ?? std.u64.MAX
+        let at: Option<u64> = if pos <= t.duration { .Some(pos) } else { .None }
+        let n = catalog_song(mut app, t.clone())
+        let _ = seen.insert(id)
+        list.comments.push(ProfileComment { id, song: n, body: move body, created: item.str_or("created_at", "") ?? "", at })
+        if !list.songs.contains(n) { list.songs.push(n) }
+    }
+    list.next = if count == 0 || next == list.next { "" } else { move next }
+    list.loaded = true
+    list.failed = false
+    true
+}
+
+priv fn artist_path(id: u64, tab: u64) -> str {
+    match tab {
+        1 => "users/$id/toptracks", 2 => "users/$id/tracks", 3 => "users/$id/albums",
+        4 => "users/$id/playlists", 5 => "stream/users/$id/reposts", 6 => "users/$id/track_likes",
+        7 => "users/$id/followers", 8 => "users/$id/followings", _ => "users/$id/comments"
+    }
+}
+
+priv fn request_listing(mut app: App, slot: u64, key: u64, tab: u64, more: bool) needs { Desktop } {
+    if app.client.is_empty() || app.offline { return }
+    let route = Route { key, tab }
+    if app.jobs[slot] != 0 && app.browse.route[slot] == route { return }
+    let base = ""
+    let suffix = ""
+    if slot == QUERY_LIST {
+        let q = app.browse.queries[key]
+        let list = q.tabs[tab]
+        if !more && (list.loaded || list.failed) { return }
+        if more { suffix = list.next.clone() }
+        let term = ""
+        std.url.encode_component(mut term, q.term)
+        let path = match tab { 1 => "/tracks", 2 => "/users", 3 => "/albums", 4 => "/playlists", _ => "" }
+        base = "search$path?q=$term&"
+    } else {
+        let artist = app.browse.people[key]
+        if !artist.loaded { return }
+        let list = artist.tabs[tab]
+        if !more && (list.loaded || list.failed) { return }
+        if more { suffix = list.next.clone() }
+        base = "${artist_path(artist.id, tab)}?"
+    }
+    let url = "https://api-v2.soundcloud.com/${base}limit=24${suffix}&client_id=${app.client}"
+    app.browse.route[slot] = route
+    read_public(mut app, slot, url)
+}
+
+// Discard query parameters and the optional playback fragment. Pasting a
+// shared link should open its page and leave the current song alone.
+priv fn search_link(input: str) -> str {
+    let link = input.trim().split("?")[0].split("#")[0].trim()
+    if link.ends_with("/") && link.len() > 23 { return link[0..link.len() - 1].clone() }
+    move link
+}
+
+priv fn open_search(mut app: App) {
+    let term = app.query.trim()
+    if term.is_empty() { go(mut app, .Search); return }
+    if term.starts_with("@") {
+        let handle = std.text.ascii_lower_str(term[1..term.len()].clone())
+        if valid_artist(handle) { show_artist(mut app, handle, 0); return }
+    }
+    let link = search_link(term)
+    if card_link(link) {
+        if !link.contains("/sets/") { show_artist(mut app, link[23..link.len()].clone(), 0); return }
+        let k = catalog_set(mut app, Card { title: "Playlist", url: link.clone(), group: "catalog", image: 0,
+            caption: "", ids: [], followers: 0, uploads: 0 })
+        go(mut app, .Discover(k))
+        return
+    }
+    if public_link(link) {
+        let path = link.split("/")
+        let tab: u64 = match path[4] {
+            "popular-tracks" => 1, "tracks" => 2, "albums" => 3, "sets" => 4, "reposts" => 5,
+            "likes" => 6, "followers" => 7, "following" => 8, "comments" => 9, _ => 0
+        }
+        if tab != 0 { show_artist(mut app, path[3].clone(), tab); return }
+        for i in 0..app.songs.len() {
+            if app.songs[i].url == link { go(mut app, .Detail(i)); return }
+        }
+        if !app.offline {
+            go(mut app, .Search)
+            app.browse.requested_link = link.clone()
+            return
+        }
+    }
+    if app.offline { go(mut app, .Search); return }
+    let q = app.browse.queries.len()
+    for i in 0..q {
+        if app.browse.queries[i].term == term { q = i; break }
+    }
+    if q == app.browse.queries.len() { app.browse.queries.push(Query { term: move term }) }
+    go(mut app, .Results(q, 0))
+}
+
+priv fn load_creator(mut app: App, index: u64, tab: u64, more: bool) needs { Desktop } {
+    if !app.browse.people[index].loaded {
+        if !app.browse.people[index].failed && (app.jobs[ARTIST_META] == 0 || app.browse.route[ARTIST_META].key != index) {
+            app.browse.route[ARTIST_META] = Route { key: index }
+            let url = "https://soundcloud.com/${app.browse.people[index].handle}"
+            read_public(mut app, ARTIST_META, url)
+        }
+        return
+    }
+    let section = if tab == 0 { 2u64 } else { tab }
+    let slot = match section { 8 => ARTIST_PEOPLE, 6 => ARTIST_LIKES, 5 => ARTIST_REPOSTS, _ => ARTIST_LIST }
+    request_listing(mut app, slot, index, section, more)
+    if app.page == .Insights { return }
+    if tab == 0 { request_listing(mut app, ARTIST_REPOSTS, index, 5, false) }
+    if app.browse.people[index].following > 0 { request_listing(mut app, ARTIST_PEOPLE, index, 8, false) }
+    if app.browse.people[index].likes > 0 { request_listing(mut app, ARTIST_LIKES, index, 6, false) }
+}
+
+priv fn load_browse(mut app: App) needs { Desktop } {
+    if app.offline { return }
+    let more = app.browse.more
+    app.browse.more = false
+    if app.page == .Likes || app.page == .Home { load_likes(mut app) }
+    if app.page is .Audience(_, tab) {
+        if tab < 2 { request_listeners(mut app, tab, more) }
+    } else if app.page is .Detail(n) {
+        if app.songs[n].private_upload { return }
+        if song_stats(app, n) is .Some(s) {
+            if s.likes != 0 { request_listeners(mut app, 0, false) }
+        }
+    } else if app.page is .Discover(k) {
+        load_set(mut app, k)
+    } else if app.page == .Search && !app.browse.requested_link.is_empty() {
+        let pending = std.mem.take(mut app.browse.requested_link)
+        read_public(mut app, LINK_TRACK, pending)
+    } else if app.page is .Home | .Search | .Stations {
+        if !app.browse.featured && !app.browse.picks_failed && app.jobs[PICKS] == 0 && !app.browse.client_failed {
+            if app.client.is_empty() {
+                if app.jobs[PUBLIC_CLIENT] == 0 && app.jobs[PROFILE_PAGE] == 0 { read_public(mut app, PUBLIC_CLIENT, "https://soundcloud.com/") }
+            } else {
+                let url = "https://api-v2.soundcloud.com/mixed-selections?limit=12&client_id=${app.client}"
+                read_public(mut app, PICKS, url)
+            }
+        }
+    } else if app.page is .Creator(index, tab) {
+        load_creator(mut app, index, tab, more)
+    } else if app.page == .Insights && app.web_user != 0 && valid_artist(app.home.handle) {
+        let handle = app.home.handle.clone()
+        let index = reserve_artist(mut app, handle)
+        load_creator(mut app, index, 2, more)
+    } else if app.page is .Share(_) {
+        if recipient_query(app) is .Some(q) {
+            if app.client.is_empty() {
+                if app.jobs[PUBLIC_CLIENT] == 0 && !app.browse.client_failed {
+                    read_public(mut app, PUBLIC_CLIENT, "https://soundcloud.com/")
+                }
+            } else { request_listing(mut app, QUERY_LIST, q, 2, more) }
+        }
+    } else if app.page is .Results(q, tab) {
+        if app.client.is_empty() {
+            if app.jobs[PUBLIC_CLIENT] == 0 && !app.browse.client_failed {
+                read_public(mut app, PUBLIC_CLIENT, "https://soundcloud.com/")
+            }
+        } else { request_listing(mut app, QUERY_LIST, q, tab, more) }
+    }
+}
+
+priv fn load_artist(mut app: App, p: u64, data: [u8]) -> bool {
+    let json = hydration(data)
+    let rows = std.json.Cursor.new(json)
+    let client = catalog_client(json) ?? ""
+    if !client.is_empty() { app.client = move client }
+    while true {
+        let .Some(item) = rows.next_elem() ?? .None else { break }
+        if (item.str_or("hydratable", "") ?? "") != "user" { continue }
+        let .Ok(user) = try item.field("data") else { continue }
+        if (user.str_or("permalink", "") ?? "") != app.browse.people[p].handle { continue }
+        if add_person(mut app, user, true) == .Some(p) { return true }
+    }
+    false
+}
+
+priv fn browse_result(mut app: App, slot: u64, data: [u8]) {
+    let route = app.browse.route[slot]
+    let p = route.key
+    let tab = route.tab
+    if slot == LIKE_METADATA {
+        accept_likes(mut app, data)
+    } else if slot == TRACK_METADATA {
+        let songs = web_tracks(data, 0) ?? []
+        for song in move songs {
+            if !app.browse.lookup_tracks.contains(song.id) { continue }
+            if index_of(app, song.id) is .Some(n) {
+                if app.songs[n].url == song.url {
+                    // This background read may predate a like, comment or a newer
+                    // track page. Fill missing display data only.
+                    if app.songs[n].cover.is_empty() { app.songs[n].cover = move song.cover }
+                    if app.songs[n].portrait.is_empty() { app.songs[n].portrait = move song.portrait }
+                    if app.songs[n].wave_url.is_empty() { app.songs[n].wave_url = move song.wave_url }
+                    if app.songs[n].genre.is_empty() { app.songs[n].genre = move song.genre }
+                    if app.songs[n].uploader == 0 { app.songs[n].uploader = song.uploader }
+                    if app.songs[n].created.is_empty() { app.songs[n].created = move song.created }
+                    if song_stats(app, n).is_none() { app.songs[n].stats = song.stats }
+                }
+            }
+        }
+        app.browse.lookup_tracks.clear()
+    } else if slot == AUDIENCE {
+        if p != app.detail.id || tab > 1 { return }
+        let list = std.mem.replace(mut app.detail.listeners[tab], Listing {})
+        if !add_listing(mut app, mut list, data) { list.failed = true }
+        app.detail.listeners[tab] = move list
+    } else if slot == PICKS {
+        let cards = web_cards(data, 6) ?? []
+        app.browse.featured = !cards.is_empty()
+        app.browse.picks_failed = !app.browse.featured
+        if app.browse.featured { merge_cards(mut app.home, move cards) }
+    } else if slot == SET_META || slot == SET_TRACKS {
+        finish_set(mut app, slot, data)
+    } else if slot == LINK_TRACK {
+        if app.page == .Search && app.browse.requested_link.is_empty() {
+            let rows = std.json.Cursor.new(hydration(data))
+            while true {
+                let .Some(entry) = rows.next_elem() ?? .None else { break }
+                if (entry.str_or("hydratable", "") ?? "") != "sound" { continue }
+                let .Ok(obj) = try entry.field("data") else { continue }
+                let .Some(track) = remote_track(obj, false) ?? .None else { continue }
+                if track.url != search_link(app.query) { return }
+                let n = catalog_song(mut app, track.clone())
+                go(mut app, .Detail(n))
+                return
+            }
+            app.error = "Couldn’t open this SoundCloud track."
+        }
+    } else if slot == PUBLIC_CLIENT {
+        let id = catalog_client(hydration(data)) ?? ""
+        if !id.is_empty() { app.client = move id }
+        app.browse.client_failed = app.client.is_empty()
+    } else if slot == ARTIST_META {
+        if !load_artist(mut app, p, data) { app.browse.people[p].failed = true }
+    } else if slot >= SMALL_WAVE && slot < WAVE_LIMIT {
+        let peaks = samples(data) ?? []
+        app.songs[p].wave_failed = peaks.is_empty()
+        app.songs[p].waveform = move peaks
+    } else if slot == QUERY_LIST {
+        let list = std.mem.replace(mut app.browse.queries[p].tabs[tab], Listing {})
+        if !add_listing(mut app, mut list, data) { list.failed = true }
+        app.browse.queries[p].tabs[tab] = move list
+    } else if slot == ARTIST_LIST || slot == ARTIST_PEOPLE || slot == ARTIST_LIKES || slot == ARTIST_REPOSTS {
+        let list = std.mem.replace(mut app.browse.people[p].tabs[tab], Listing {})
+        if tab == 9 {
+            let owner = app.browse.people[p].id
+            if !add_profile_comments(mut app, mut list, data, owner) { list.failed = true }
+        } else if !add_listing(mut app, mut list, data) { list.failed = true }
+        if tab == 5 && app.browse.people[p].id == app.web_user {
+            for n in list.songs {
+                if !app.home.reposts.contains(app.songs[n].id) { app.home.reposts.push(app.songs[n].id) }
+            }
+        }
+        app.browse.people[p].tabs[tab] = move list
+    }
+}
+
+priv fn retry_browse(mut app: App) {
+    app.browse.client_failed = false
+    app.browse.picks_failed = false
+    if app.page is .Discover(_) { app.browse.set = std.u64.MAX }
+    if app.page == .Insights {
+        if person_index(app, app.home.handle) is .Some(p) {
+            app.browse.people[p].failed = false
+            app.browse.people[p].tabs[2] = Listing {}
+        }
+    } else if app.page is .Creator(p, tab) {
+        app.browse.people[p].failed = false
+        app.browse.people[p].tabs[if tab == 0 { 2 } else { tab }] = Listing {}
+    } else if app.page is .Results(q, tab) {
+        app.browse.queries[q].tabs[tab] = Listing {}
+    }
+}
+
+priv fn visible_metadata(app: App, c: Canvas) -> Vec<u64> {
+    let entries: Vec<u64> = []
+    for n in c.waves {
+        if app.songs[n].wave_url.is_empty() && !entries.contains(n) { entries.push(n) }
+    }
+    for item in c.hits {
+        let n = match item.action { .Select(i) => i, .Go(.Detail(i)) => i, .Artist(i) => i, _ => continue }
+        if item.y >= c.bottom || n >= app.songs.len() { continue }
+        let t = app.songs[n]
+        if t.cover.is_empty() || (app.page == .Insights && t.portrait.is_empty()) {
+            if t.id < LOCAL_BASE && !t.metadata_requested && !entries.contains(n) { entries.push(n) }
+        }
+        if entries.len() >= 15 { break }
+    }
+    move entries
+}
+
+priv fn request_visible_media(mut app: App, c: Canvas) needs { Desktop } {
+    if app.offline { return }
+    if app.jobs[TRACK_METADATA] == 0 && !app.browse.client_failed {
+        let ids = ""
+        for n in visible_metadata(app, c) {
+            if app.songs[n].metadata_requested || !can_stream(app.songs[n]) { continue }
+            if app.client.is_empty() {
+                if app.jobs[PUBLIC_CLIENT] == 0 && app.jobs[PROFILE_PAGE] == 0 { read_public(mut app, PUBLIC_CLIENT, "https://soundcloud.com/") }
+                break
+            }
+            app.songs[n].metadata_requested = true
+            if !ids.is_empty() { ids.push(",") }
+            ids.push("${app.songs[n].id}")
+            app.browse.lookup_tracks.push(app.songs[n].id)
+            if app.browse.lookup_tracks.len() >= 15 { break }
+        }
+        if !ids.is_empty() {
+            let url = "https://api-v2.soundcloud.com/tracks?ids=$ids&client_id=${app.client}"
+            read_public(mut app, TRACK_METADATA, url)
+        }
+    }
+    for n in c.waves {
+        if app.songs[n].wave_url.is_empty() || !app.songs[n].waveform.is_empty() || app.songs[n].wave_failed { continue }
+        let slot = WAVE_LIMIT
+        for i in SMALL_WAVE..WAVE_LIMIT {
+            if app.jobs[i] != 0 && app.browse.route[i].key == n { slot = WAVE_LIMIT; break }
+            if app.jobs[i] == 0 && slot == WAVE_LIMIT { slot = i }
+        }
+        if slot == WAVE_LIMIT { continue }
+        app.browse.route[slot] = Route { key: n }
+        let url = app.songs[n].wave_url.clone()
+        read_public(mut app, slot, url)
+    }
+}

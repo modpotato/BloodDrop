@@ -1,0 +1,138 @@
+namespace blooddrop
+
+priv fn search_input(mut c: Canvas, app: App, x: i32, y: i32, w: i32) needs { Desktop } {
+    let focus = app.editing
+    let hot = hit(mut c, x, y, w, 47, .SearchFocus)
+    Desktop.box(x, y, w, 47, 12, if focus { RED } else if hot { MUTED } else { BORDER })
+    Desktop.box(x + 1, y + 1, w - 2, 45, 11, PANEL)
+    Desktop.glyph(x + 24, y + 23, 20, I_SEARCH, SOFT)
+    if app.query.is_empty() {
+        text(x + 49, y, w - 165, 47, 15, 0, MUTED, "Search tracks, artists, albums and playlists, or paste a SoundCloud link")
+    } else {
+        icon(mut c, x + w - 124, y + 23, I_X, 16, MUTED, .Clear)
+    }
+    if focus { paint_field(x + 45, y + 5, w - 193, 37, 16, app.query, app.search_edit.caret, app.search_edit.select_all) }
+    else if !app.query.is_empty() { text(x + 45, y, w - 193, 47, 16, 1, WHITE, app.query) }
+    let submit = hit(mut c, x + w - 100, y + 6, 93, 35, .SearchSubmit)
+    Desktop.box(x + w - 100, y + 6, 93, 35, 9, if submit { BUTTON_HOT } else { BUTTON })
+    center(x + w - 100, y + 6, 93, 35, 13, 1, ON_BUTTON, if app.jobs[LINK_TRACK] != 0 { "Opening…" } else { "Search" })
+}
+
+priv fn search_page(mut c: Canvas, app: App, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    search_input(mut c, app, x, y + 10, w)
+    let top = y + 84
+    if app.page is .Results(q, tab) {
+        let left = x
+        Desktop.box(x, top + 40, w, 1, 0, EDGE)
+        let labels = ["Everything", "Tracks", "People", "Albums", "Playlists"]
+        for i in 0..labels.len() {
+            let d = width_of(labels[i], 14, 1) + 5
+            tab_button(mut c, left, top, d, labels[i], i == tab, .Go(.Results(q, i)))
+            left += d + 25
+        }
+        top += 59
+        let results = app.browse.queries[q].tabs[tab]
+        let empty = results.songs.is_empty() && results.people.is_empty() && results.sets.is_empty()
+        if empty {
+            if app.offline {
+                top += content_message(mut c, x, top, w, I_CLOUD_OFF, "You’re offline", "Connect to see more results.", "Go online", .Offline)
+            } else if results.failed || app.browse.client_failed {
+                top += content_message(mut c, x, top, w, I_CLOUD_OFF, "Search is unavailable", "Couldn’t reach SoundCloud.", "Try again", .RetryBrowse)
+            } else if !results.loaded {
+                skeleton(x, top, w, 5)
+                top += 350
+            } else {
+                top += content_message(mut c, x, top, w, I_SEARCH, "No results for “${app.browse.queries[q].term}”", "Check the spelling or try a different search.", "New search", .Clear)
+            }
+        } else {
+            let sidebar = if tab == 0 && w >= 900 && !results.people.is_empty() && !results.songs.is_empty() { std.num.clamp(w / 4, 249, 308) } else { 0 }
+            let width = if sidebar == 0 { w } else { w - sidebar - 41 }
+            let bottom = top
+            if !results.people.is_empty() {
+                if sidebar > 0 {
+                    let sx = x + w - sidebar
+                    title_line(mut c, sx, top, sidebar, "People", I_USERS, .Go(.Results(q, 2)))
+                    bottom += 44
+                    for i in 0..std.num.min(6, results.people.len()) {
+                        let p = results.people[i]
+                        let a = app.browse.people[p]
+                        let over = hit(mut c, sx, bottom, sidebar, 62, .Person(p))
+                        if bottom < c.bottom && bottom > -64 { portrait(sx, bottom + 7, 46, a.avatar) }
+                        text(sx + 57, bottom + 7, sidebar - 78, 24, 14, 1, if over { RED } else { WHITE }, a.name)
+                        text(sx + 57, bottom + 31, sidebar - 70, 21, 12, 0, MUTED, "${compact(a.followers)} followers")
+                        Desktop.glyph(sx + sidebar - 9, bottom + 30, 14, I_CHEVRON_RIGHT, SOFT)
+                        bottom += 62
+                    }
+                } else if tab == 0 {
+                    title_line(mut c, x, top, width, "People", I_USERS, .Go(.Results(q, 2)))
+                    top += 41
+                    let sample: Vec<u64> = []
+                    for i in 0..std.num.min(2, results.people.len()) { sample.push(results.people[i]) }
+                    top += user_list(mut c, app, sample, x, top, width) + 20
+                } else { top += user_list(mut c, app, results.people, x, top, width) }
+            }
+            if !results.sets.is_empty() {
+                if tab == 0 {
+                    title_line(mut c, x, top, width, "Albums and playlists", I_ALBUM, .Go(.Results(q, 4)))
+                    top += 49
+                    let sample: Vec<u64> = []
+                    for i in 0..std.num.min(std.num.clamp((width + 22) / 195, 2, 9).to_u64(), results.sets.len()) { sample.push(results.sets[i]) }
+                    top += set_grid(mut c, app, sample, x, top, width)
+                } else { top += set_grid(mut c, app, results.sets, x, top, width) }
+            }
+            if !results.songs.is_empty() {
+                if tab == 0 {
+                    title_line(mut c, x, top, width, "Tracks", I_WAVES, .Go(.Results(q, 1)))
+                    top += 43
+                }
+                top += feed_list(mut c, app, results.songs, x, top, width)
+            }
+            top = std.num.max(top, bottom)
+            top += more_button(mut c, x, top, width, results, app.jobs[QUERY_LIST] != 0)
+        }
+        return top - y + 21
+    }
+    let blank = app.query.trim().is_empty()
+    if blank {
+        let count = app.browse.queries.len()
+        if count > 0 {
+            title_line(mut c, x, top, w, "Recent searches", I_HISTORY, .None)
+            top += 43
+            for i in 0..std.num.min(count, 4) {
+                let q = count - i - 1
+                let over = hit(mut c, x, top, w, 39, .Go(.Results(q, 0)))
+                if over { Desktop.box(x, top, w, 39, 7, SURFACE) }
+                Desktop.glyph(x + 17, top + 19, 15, I_SEARCH, MUTED)
+                text(x + 38, top, w - 75, 39, 14, 1, WHITE, app.browse.queries[q].term)
+                Desktop.glyph(x + w - 20, top + 19, 16, I_ARROW_UP_RIGHT, SOFT)
+                top += 39
+            }
+            top += 24
+        }
+        if !app.offline {
+            top += shelf(mut c, app, 12, x, top, w)
+            top += shelf(mut c, app, 13, x, top, w)
+            top += shelf(mut c, app, 4, x, top, w)
+        }
+    }
+    let tracks = if blank { rows(app, .History) } else { rows(app, .Search) }
+    if !tracks.is_empty() {
+        title_line(mut c, x, top, w, if blank { "Recently played" } else { "In your library" }, I_LIBRARY, if blank { .Go(.History) } else { .None })
+        top += 46
+        for i in 0..std.num.min(tracks.len(), 16) { row(mut c, app, x, top, w, tracks[i]); top += 65 }
+    } else if !blank {
+        if app.offline {
+            top += content_message(mut c, x, top, w, I_SEARCH, "No local matches", "Go online to search SoundCloud.", "Go online", .Offline)
+        } else {
+            let hot = hit(mut c, x, top, w, 66, .SearchSubmit)
+            Desktop.box(x, top, w, 66, 10, if hot { HOVER } else { SURFACE })
+            Desktop.glyph(x + 30, top + 33, 22, I_SEARCH, RED)
+            text(x + 57, top, w - 119, 66, 16, 1, WHITE, "Search SoundCloud for “${app.query}”")
+            Desktop.glyph(x + w - 33, top + 33, 19, I_ARROW_RIGHT, SOFT)
+            top += 94
+        }
+    } else if top == y + 84 {
+        top += content_message(mut c, x, top, w, I_SEARCH, "Find music and artists", "Enter a song title, @artist or public link.", "", .None)
+    }
+    top - y + 17
+}

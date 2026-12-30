@@ -1,0 +1,43 @@
+name: Windows
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Blood 0.0.26
+        shell: pwsh
+        run: |
+          $zip = "$env:RUNNER_TEMP/blood.zip"
+          $dir = "$env:RUNNER_TEMP/blood"
+          Invoke-WebRequest https://github.com/anomalyco/blood/releases/download/v0.0.26/blood-0.0.26-windows-x86_64.zip -OutFile $zip
+          if ((Get-FileHash $zip).Hash -ne '99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb') {
+            throw 'Blood archive checksum mismatch'
+          }
+          Expand-Archive $zip -DestinationPath $dir
+          $compiler = Get-ChildItem $dir -Recurse -File -Filter blood.exe | Select-Object -First 1
+          if (!$compiler) { throw 'Missing Blood compiler' }
+          $compiler.DirectoryName >> $env:GITHUB_PATH
+      - run: blood check
+      - run: blood lint
+      - name: Test BloodDrop
+        shell: pwsh
+        run: |
+          Add-Type -Name Audio -Namespace Windows -MemberDefinition '[System.Runtime.InteropServices.DllImport("winmm.dll")] public static extern uint waveOutGetNumDevs();'
+          $outputs = [Windows.Audio]::waveOutGetNumDevs()
+          if ($outputs -eq 0) {
+            Write-Host 'No Windows audio output. Skipping the MCI playback test.'
+            blood test --skip-tag audio-device
+          } else {
+            blood test
+          }
+      - run: clang -Wall -Wextra -Werror -fsyntax-only (Get-ChildItem native/*.c).FullName
+      - run: blood build blooddrop.main --release -o BloodDrop.exe

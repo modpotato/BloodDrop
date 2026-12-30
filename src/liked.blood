@@ -1,0 +1,100 @@
+namespace blooddrop
+
+// The membership endpoint can return IDs even when the collection endpoint
+// returns no rows. Once its cursor runs out, resolve only missing public
+// tracks. One request per click, with at most one automatic recovery page.
+priv const LIKE_METADATA: u64 = 24
+
+priv struct LikeLookup {
+    missing: Vec<u64> = []
+    batch: Vec<u64> = []
+    start: u64 = 0
+    requested: bool = false
+    failed: bool = false
+}
+
+priv fn prepare_likes(mut app: App) {
+    app.jobs[LIKE_METADATA] = 0
+    app.sync.lookup = LikeLookup {}
+    if !app.sync.loaded[31] || app.api { return }
+    let seen: Set<u64> = Set.new()
+    for track in app.songs { if !track.private_upload { let _ = seen.insert(track.id) } }
+    let visible = false
+    for id in app.home.liked_ids {
+        if seen.contains(id) { visible = true }
+        else { app.sync.lookup.missing.push(id) }
+    }
+    // SoundCloud can return a speculative next page even after the last
+    // track. Membership is authoritative once all liked IDs are resolved.
+    if app.home.ids_complete && app.sync.loaded[22] && app.sync.lookup.missing.is_empty() {
+        app.sync.cursors[22] = ""
+    }
+    if !app.sync.cursors[22].is_empty() { app.sync.lookup.missing.clear(); return }
+    app.sync.lookup.requested = !visible && !app.sync.lookup.missing.is_empty()
+}
+
+priv fn more_likes(app: App) -> bool {
+    !app.offline && !app.reconnect && app.web_user > 0 && !app.sync.failed[31] &&
+        app.sync.lookup.start < app.sync.lookup.missing.len()
+}
+
+priv fn load_likes(mut app: App) needs { Desktop } {
+    if !app.sync.lookup.requested || app.sync.op != 0 || app.jobs[LIKE_METADATA] != 0 ||
+        !more_likes(app) || app.social.op != 0 { return }
+    if app.client.is_empty() {
+        if !app.browse.client_failed {
+            if app.jobs[PUBLIC_CLIENT] == 0 { read_public(mut app, PUBLIC_CLIENT, "https://soundcloud.com/") }
+            if app.jobs[PUBLIC_CLIENT] != 0 { return }
+        }
+        app.sync.lookup.requested = false
+        app.sync.lookup.failed = true
+        return
+    }
+    app.sync.lookup.batch.clear()
+    let ids = ""
+    let start = app.sync.lookup.start
+    let end = std.num.min(start + 40, app.sync.lookup.missing.len())
+    for i in start..end {
+        let id = app.sync.lookup.missing[i]
+        if !ids.is_empty() { ids.push(",") }
+        ids.push("$id")
+        app.sync.lookup.batch.push(id)
+    }
+    app.sync.lookup.requested = false
+    app.sync.lookup.failed = false
+    read_public(mut app, LIKE_METADATA, "https://api-v2.soundcloud.com/tracks?ids=$ids&client_id=${app.client}")
+    if app.jobs[LIKE_METADATA] == 0 { app.sync.lookup.failed = true; app.sync.lookup.batch.clear() }
+}
+
+priv fn accept_likes(mut app: App, data: [u8]) {
+    let batch = std.mem.take(mut app.sync.lookup.batch)
+    if batch.is_empty() || !app.sync.loaded[31] || app.web_user == 0 { return }
+    let .Ok(tracks) = try web_tracks(data, 2) else { app.sync.lookup.failed = true; return }
+    for track in move tracks {
+        if !batch.contains(track.id) || !app.home.liked_ids.contains(track.id) || app.social.unliked.contains(track.id) { continue }
+        let n = catalog_song(mut app, move track)
+        app.songs[n].liked = true
+    }
+    app.sync.lookup.start += batch.len()
+    app.sync.lookup.failed = false
+}
+
+priv fn page_next(app: App, kind: i32) -> Action {
+    if kind < 1 || kind > 3 || app.web_user == 0 || app.offline || app.reconnect { return .None }
+    if !app.sync.cursors[kind.to_u64() + 20].is_empty() { return .Read(20 + kind, true) }
+    if kind == 2 {
+        if more_likes(app) { return .MoreLikes }
+        if !app.sync.cursors[31].is_empty() { return .Read(31, true) }
+    }
+    .None
+}
+
+priv fn page_button(mut c: Canvas, app: App, kind: i32, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let action = page_next(app, kind)
+    if action == .None { return 0 }
+    let busy = app.sync.op != 0 || app.cloud.pending != 0 || (kind == 2 && app.jobs[LIKE_METADATA] != 0)
+    let retry = action == .MoreLikes && app.sync.lookup.failed
+    muted_button(mut c, x + w / 2 - 93, y + 13, 186, if retry { I_REFRESH_CW } else { I_CHEVRON_DOWN },
+        if busy { "Loading…" } else if retry { "Try again" } else { "Load more" }, if busy { .None } else { action })
+    64
+}

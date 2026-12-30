@@ -1,0 +1,535 @@
+namespace blooddrop
+
+// Only a click in the active profile can create one of these requests.
+// A failed or ambiguous write is never replayed on launch or reconnect.
+priv const LIKE: i32 = 1
+priv const UNLIKE: i32 = 2
+priv const COMMENT: i32 = 3
+priv const FOLLOW: i32 = 4
+priv const UNFOLLOW: i32 = 5
+priv const REPOST: i32 = 6
+priv const UNREPOST: i32 = 7
+priv const SEND_NOTE: i32 = 8
+priv const REPOST_SET: i32 = 9
+priv const UNREPOST_SET: i32 = 10
+priv const LIKE_SET: i32 = 11
+priv const UNLIKE_SET: i32 = 12
+priv const APPEND_SET: i32 = 13
+priv const CREATE_SET: i32 = 14
+priv const PUBLISH: i32 = 16
+
+priv struct Draft {
+    track: u64 = 0
+    text: str = ""
+    caret: u64 = 0
+    select_all: bool = false
+    time: i64 = -1
+}
+
+priv struct Social {
+    op: i32 = 0
+    key: u64 = 0
+    owner: u64 = 0
+    target: u64 = 0
+    comment: u64 = 0
+    system: str = ""
+    deadline: u64 = 0
+    editor: bool = false
+    draft: Draft = Draft {}
+    saved: Vec<Draft> = []
+    sent: Draft = Draft {}
+    person: Option<Card> = .None
+    // Edits confirmed after an older library request was dispatched.
+    liked: Vec<u64> = []
+    unliked: Vec<u64> = []
+}
+
+@derive(std.Json)
+priv struct SiteChange {
+    owner: str, id: str, op: i32, body: str, time: i64, client: str, playlist: str, sharing: str
+    description: str = "", genre: str = "", bytes: str = "", comment: str = "", system: str = ""
+    owned: bool = false
+}
+
+priv fn resource_id(obj: std.json.Cursor, kind: str) -> u64 {
+    let urn = obj.str_or("urn", "") ?? ""
+    let prefix = "soundcloud:$kind:"
+    if urn.starts_with(prefix) { return std.num.parse_u64(urn[prefix.len()..urn.len()]) ?? 0 }
+    obj.u64_or("id", 0) ?? 0
+}
+
+// A success response for another user, track or object is ambiguous.
+// Keep the original draft until we have a matching comment identifier.
+priv fn matches_resource(obj: std.json.Cursor, kind: str, target: u64) -> bool {
+    target != 0 && (obj.u64_or("id", target) ?? 0) == target &&
+        (obj.str_or("urn", "soundcloud:$kind:$target") ?? "") == "soundcloud:$kind:$target"
+}
+
+priv fn comment_receipt(data: [u8], owner: u64, target: u64) -> u64 {
+    let root = std.json.Cursor.new(data)
+    let obj = root.field("comment") ?? root
+    let cid = resource_id(obj, "comments")
+    if !matches_resource(obj, "comments", cid) || owner == 0 || target == 0 { return 0 }
+    if (obj.u64_or("user_id", owner) ?? 0) != owner || (obj.u64_or("track_id", target) ?? 0) != target { return 0 }
+    if (obj.str_or("user_urn", "soundcloud:users:$owner") ?? "") != "soundcloud:users:$owner" ||
+        (obj.str_or("track_urn", "soundcloud:tracks:$target") ?? "") != "soundcloud:tracks:$target" { return 0 }
+    if (try obj.field("user")) is .Ok(user) { if !matches_resource(user, "users", owner) { return 0 } }
+    if (try obj.field("track")) is .Ok(track) { if !matches_resource(track, "tracks", target) { return 0 } }
+    cid
+}
+
+priv fn notify(mut app: App, message: str) {
+    app.flash = message.clone()
+    app.flash_until = std.perf.now_ns() + 2700000000
+}
+
+priv fn text_count(value: str) -> u64 {
+    let count: u64 = 0
+    for _ in value.chars() { count += 1 }
+    count
+}
+
+priv fn replace_selection(mut draft: Draft) {
+    if draft.select_all {
+        draft.text = ""
+        draft.caret = 0
+        draft.select_all = false
+    }
+}
+
+priv fn type_comment(mut draft: Draft, code: u32) {
+    let .Some(ch) = std.text.Char.check(code) else { return }
+    if code < 32 || code == 127 { return }
+    replace_selection(mut draft)
+    if text_count(draft.text) >= 500 { return }
+    let next = draft.text[0..draft.caret].clone()
+    std.text.push_char(mut next, ch)
+    let point = next.len()
+    next.push(draft.text[draft.caret..draft.text.len()])
+    draft.text = move next
+    draft.caret = point
+}
+
+priv fn next_char(s: str, i: u64) -> u64 {
+    let at = std.num.min(s.len(), i + 1)
+    while at < s.len() && !s.is_char_boundary(at) { at += 1 }
+    at
+}
+
+priv fn comment_key(mut app: App, key: i32, ctrl: bool) needs { Desktop } {
+    if key == 27 { app.social.editor = false; return }
+    if key == 13 {
+        if app.page is .Detail(n) { submit_comment(mut app, n) }
+        return
+    }
+    draft_key(mut app.social.draft, key, ctrl)
+}
+
+priv fn draft_key(mut d: Draft, key: i32, ctrl: bool) needs { Desktop } {
+    if ctrl && key == 86 { Desktop.action(8); return }
+    if ctrl && key == 65 { d.select_all = true; return }
+    if ctrl && (key == 67 || key == 88) && d.select_all {
+        if Desktop.copy_link(std.sys.utf8_to_utf16_nul(d.text)) != 0 && key == 88 { replace_selection(mut d) }
+        return
+    }
+    let left = d.text.floor_char_boundary(if d.caret > 0 { d.caret - 1 } else { 0 })
+    let right = next_char(d.text, d.caret)
+    if key == 8 || key == 46 {
+        if d.select_all { replace_selection(mut d) }
+        else {
+            let from = if key == 8 { left } else { d.caret }
+            let to = if key == 8 { d.caret } else { right }
+            d.text = "${d.text[0..from]}${d.text[to..d.text.len()]}"
+            d.caret = from
+        }
+    }
+    if key == 36 || key == 37 { d.caret = if key == 36 || d.select_all { 0 } else { left }; d.select_all = false }
+    if key == 35 || key == 39 { d.caret = if key == 35 || d.select_all { d.text.len() } else { right }; d.select_all = false }
+}
+
+priv fn change_draft(mut social: Social, id: u64) {
+    if social.draft.track == id { return }
+    let old = std.mem.replace(mut social.draft, Draft {})
+    if !old.text.is_empty() { social.saved.push(move old) }
+    social.draft = Draft { track: id }
+    for i in 0..social.saved.len() {
+        if social.saved[i].track == id {
+            social.draft = social.saved[i].clone()
+            let _ = social.saved.try_remove(i)
+            break
+        }
+    }
+}
+
+priv fn comment_position(app: App, n: u64) -> i64 {
+    if current(app) != n { return 0 }
+    std.num.min(86399999, std.num.min(app.prefs.position, app.songs[n].duration)).to_i64()
+}
+
+priv fn focus_comment(mut app: App, n: u64, toggle: bool) {
+    if !app.detail.commentable || app.offline { return }
+    let id = app.songs[n].id
+    if app.social.op == COMMENT && app.social.target == id { return }
+    change_draft(mut app.social, id)
+    if toggle {
+        app.social.draft.time = if app.social.draft.time >= 0 { -1 } else { comment_position(app, n) }
+    } else if !app.social.editor && app.social.draft.text.is_empty() && current(app) == n && app.prefs.position > 0 {
+        app.social.draft.time = comment_position(app, n)
+    }
+    app.editing = false
+    app.social.editor = true
+    app.error = ""
+}
+
+priv fn mark_comment(mut app: App, n: u64, at: u64) {
+    let id = app.songs[n].id
+    if !app.detail.details || app.detail.id != id || !app.detail.commentable || app.offline ||
+        app.social.op == COMMENT || at > app.songs[n].duration || at > 86399999 { return }
+    focus_comment(mut app, n, false)
+    app.social.draft.time = at.to_i64()
+    app.scroll = 0
+}
+
+priv fn mention_listener(mut app: App, n: u64, i: u64) {
+    if i >= app.detail.comments.len() || app.social.op == COMMENT || app.offline || !app.detail.commentable { return }
+    let handle = app.detail.comments[i].handle.clone()
+    if !valid_artist(handle) || app.songs[n].id != app.detail.id { return }
+    let at = app.detail.comments[i].at
+    change_draft(mut app.social, app.detail.id)
+    let prefix = "@$handle "
+    let body = app.social.draft.text.clone()
+    if !body.starts_with(prefix) {
+        if text_count(body) + text_count(prefix) > 500 { app.error = "Shorten your draft to add a mention."; return }
+        app.social.draft.text = "$prefix$body"
+        app.social.draft.caret = app.social.draft.text.len()
+        app.social.draft.select_all = false
+        if body.is_empty() {
+            app.social.draft.time = if at is .Some(ms) { ms.to_i64() } else { -1 }
+        }
+    }
+    app.social.editor = true
+    app.scroll = 0
+}
+
+priv fn account_required(mut app: App) -> bool {
+    if app.offline { app.error = "Turn off offline mode to use SoundCloud."; return true }
+    if app.web_user == 0 || app.profile == 0 {
+        go(mut app, .Accounts)
+        app.error = "Sign in to like, repost, follow and comment."
+        return true
+    }
+    if app.reconnect {
+        app.error = "Reconnect to SoundCloud to make changes."
+        return true
+    }
+    if app.social.op != 0 || app.cloud.pending != 0 {
+        app.error = "A SoundCloud request is still in progress."
+        return true
+    }
+    false
+}
+
+priv fn api_comment(draft: Draft) -> Vec<u8> {
+    let body = std.json.encode(draft.text.trim())
+    let stamp = if draft.time < 0 { "" } else { ",\"timestamp\":${draft.time}" }
+    std.bytes.of_str("{\"comment\":{\"body\":$body$stamp}}")
+}
+
+priv fn site_payload(app: App, op: i32, target: u64) -> str {
+    let data = SiteChange { owner: "${app.web_user}", id: "$target", op, client: app.client.clone(),
+        playlist: "${app.picker.destination}", sharing: if app.picker.hidden { "private" } else { "public" },
+        body: if op == CREATE_SET { app.picker.draft.text.trim() } else if op == COMMENT { app.social.draft.text.trim() } else if op == SEND_NOTE { app.sync.draft.text.trim() } else { "" },
+        time: if op == COMMENT { app.social.draft.time } else { -1 } }
+    if op == LIKE_SET || op == UNLIKE_SET { data.system = app.social.system.clone() }
+    if op == COMMENT || op == LIKE || op == UNLIKE || op == HEART_COMMENT || op == UNHEART_COMMENT || op == REMOVE_COMMENT {
+        if index_of(app, target) is .Some(n) { data.owned = private_song(app, n) }
+    }
+    if op == HEART_COMMENT || op == UNHEART_COMMENT || op == REMOVE_COMMENT { data.comment = "${app.social.comment}" }
+    if op == PUBLISH {
+        data.body = app.upload.inputs[0].text.trim()
+        data.genre = app.upload.inputs[1].text.trim()
+        data.description = app.upload.inputs[2].text.trim()
+        data.sharing = if app.upload.hidden { "private" } else { "public" }
+        data.bytes = "${app.upload.size}"
+    }
+    let encoded = ""
+    std.url.encode_component(mut encoded, std.json.encode(data))
+    move encoded
+}
+
+priv fn submit_change(mut app: App, op: i32, target: u64) -> bool needs { Desktop } {
+    if target == 0 || target >= LOCAL_BASE || account_required(mut app) { return false }
+    if app.api && op > UNREPOST && op != PUBLISH {
+        app.error = "This action needs a SoundCloud web sign-in."
+        return false
+    }
+    app.error = ""
+    app.flash = ""
+    if app.api {
+        if Desktop.fetch(6, std.sys.utf8_to_utf16_nul("")) == 0 {
+            app.error = "Connect your API account again."
+            return false
+        }
+        app.cloud.buffer = Vec.filled(2097152, 0)
+        app.cloud.pending = 6
+    } else {
+        let interrupted = app.sync.op == 20 && (!app.sync.loaded[21] || !app.sync.loaded[22] || !app.sync.loaded[23] || !app.sync.loaded[36])
+        open_request(mut app, 15, "")
+        if interrupted && app.sync.op == 0 { app.sync.resume_home = true }
+        if app.web_mode != 15 || app.web_key != app.profile { return false }
+        let payload = site_payload(app, op, target)
+        if Desktop.site_send(app.profile, app.web_user, std.sys.utf8_to_utf16_nul(payload), if op == PUBLISH { 2 } else { 0 }) == 0 {
+            app.error = "Could not start the SoundCloud request. Reconnect and try again."
+            finish_web(mut app)
+            return false
+        }
+    }
+    app.social.op = op
+    app.social.key = app.profile
+    app.social.owner = app.web_user
+    app.social.target = target
+    app.social.deadline = std.perf.now_ns() + if op == PUBLISH { 1510000000000u64 } else { 34000000000u64 }
+    if op == COMMENT {
+        app.social.sent = app.social.draft.clone()
+        app.social.editor = false
+    }
+    if op == SEND_NOTE {
+        app.sync.sent = app.sync.draft.clone()
+        app.sync.input = false
+    }
+    true
+}
+
+priv fn press_like(mut app: App, n: u64) needs { Desktop } {
+    if !can_like(app, n) { return }
+    if app.songs[n].id >= LOCAL_BASE { toggle_like(mut app, n); return }
+    let op = if has_like(app, n) { UNLIKE } else { LIKE }
+    let id = app.songs[n].id
+    let _ = submit_change(mut app, op, id)
+}
+
+priv fn submit_comment(mut app: App, n: u64) needs { Desktop } {
+    if app.social.op == COMMENT { return }
+    let id = app.songs[n].id
+    if app.detail.id != id || !app.detail.details || !app.detail.commentable || app.social.draft.track != id { return }
+    if app.social.draft.text.trim().is_empty() { app.error = "Write a comment first."; return }
+    if text_count(app.social.draft.text) > 500 { app.error = "Use 500 characters or fewer."; return }
+    if app.social.draft.time >= 0 && app.social.draft.time.to_u64() > app.songs[n].duration { app.error = "Choose a time within the track."; return }
+    let _ = submit_change(mut app, COMMENT, id)
+}
+
+priv fn updated_count(count: u64, add: bool) -> u64 {
+    if add { return if count == std.u64.MAX { count } else { count + 1 } }
+    if count == 0 { 0 } else { count - 1 }
+}
+
+priv fn remember_first(list: Vec<u64>, id: u64, add: bool) -> Vec<u64> {
+    let updated: Vec<u64> = []
+    if add { updated.push(id) }
+    for entry in list { if entry != id { updated.push(entry) } }
+    move updated
+}
+
+priv fn apply_comment(mut app: App, id: u64, cid: u64) {
+    let sent = std.mem.replace(mut app.social.sent, Draft {})
+    if app.social.draft.track == id && app.social.draft.text == sent.text { app.social.draft = Draft { track: id } }
+    for i in 0..app.social.saved.len() {
+        if app.social.saved[i].track == id && app.social.saved[i].text == sent.text {
+            let _ = app.social.saved.try_remove(i)
+            break
+        }
+    }
+    if index_of(app, id) is .Some(song) {
+        for p in 0..app.browse.people.len() {
+            if app.songs[song].private_upload { break }
+            if app.browse.people[p].id != app.web_user || !app.browse.people[p].tabs[9].loaded { continue }
+            let list = std.mem.replace(mut app.browse.people[p].tabs[9], Listing {})
+            let rows = std.mem.take(mut list.comments)
+            list.comments.push(ProfileComment { id: cid, song, body: sent.text.trim(), created: "",
+                at: if sent.time < 0 { .None } else { .Some(sent.time.to_u64()) } })
+            for row in move rows { if row.id != cid { list.comments.push(move row) } }
+            list.songs = remember_first(list.songs, song, true)
+            app.browse.people[p].tabs[9] = move list
+        }
+    }
+    if app.detail.id != id { return }
+    let display = account_name(app)
+    let fresh = Comment { id: cid, owner: app.web_user, name: if display == app.home.handle { "@$display" } else { move display }, avatar: avatar(app),
+        handle: app.home.handle.clone(), body: sent.text.trim(), age: "Just now",
+        at: if sent.time < 0 { .None } else { .Some(sent.time.to_u64()) } }
+    insert_receipt(mut app.detail, move fresh)
+    app.detail.discussion = true
+    app.detail.need_reactions = !app.api
+}
+
+priv fn change_error(status: i32) -> str {
+    match status {
+        401 => "Session expired. Reconnect to SoundCloud.",
+        403 => "SoundCloud declined this action.",
+        404 => "This item is no longer available.",
+        406 => "SoundCloud’s upload form has changed. The file was not sent.",
+        415 => "The selected file changed or is unreadable. Choose it again.",
+        409 => "Account mismatch. Reconnect the selected account.",
+        412 => "SoundCloud returned an incomplete playlist. Nothing was changed.",
+        422 => "SoundCloud could not accept this change.",
+        424 => "SoundCloud didn’t return the expected upload details.",
+        429 => "SoundCloud rate limit reached. Try again later.",
+        598 => "Result unknown. Refresh before trying again.",
+        _ => "Could not reach SoundCloud. Try again later."
+    }
+}
+
+priv fn change_complete(mut app: App, status: i32, cid: u64) needs { std.sys.Fs } {
+    let op = app.social.op
+    if op == 0 { return }
+    let id = app.social.target
+    let system = std.mem.take(mut app.social.system)
+    app.social.op = 0
+    app.social.deadline = 0
+    if app.social.key != app.profile || app.social.owner != app.web_user { return }
+    let reaction = op == HEART_COMMENT || op == UNHEART_COMMENT || op == REMOVE_COMMENT
+    let wrong = reaction && (cid == 0 || cid != app.social.comment)
+    if reaction { app.social.comment = 0 }
+    if status < 200 || status >= 300 || wrong || ((op == COMMENT || op == CREATE_SET || op == APPEND_SET || op == PUBLISH) && cid == 0) {
+        if status == 401 || status == 409 { app.reconnect = true }
+        if status == 401 || status == 409 || status == 429 { app.sync.resume_home = false }
+        app.error = change_error(if status >= 200 && status < 300 { 598 } else { status })
+        return
+    }
+    app.reconnect = false
+    app.error = ""
+    if op == HEART_COMMENT || op == UNHEART_COMMENT {
+        apply_reaction(mut app, id, cid, op == HEART_COMMENT)
+        return
+    }
+    if op == PUBLISH {
+        app.upload.published = cid
+        app.upload.progress = 100
+        app.sync.loaded[42] = false
+        app.sync.failed[42] = false
+        app.sync.cursors[42] = ""
+        notify(mut app, "SoundCloud accepted your upload")
+        return
+    }
+    if op == CREATE_SET || op == APPEND_SET {
+        finish_playlist_change(mut app, op, id, cid, status == 208)
+        return
+    }
+    if op == SEND_NOTE {
+        sent_note(mut app, id)
+        notify(mut app, "Message sent")
+        return
+    } else if op == LIKE_SET || op == UNLIKE_SET {
+        save_set_receipt(mut app, id, system, op == LIKE_SET)
+    } else if op == REPOST_SET || op == UNREPOST_SET {
+        let add = op == REPOST_SET
+        app.home.reposted_sets = remember_first(app.home.reposted_sets, id, add)
+        notify(mut app, if add { "Playlist reposted" } else { "Playlist repost removed" })
+    } else if op == FOLLOW || op == UNFOLLOW {
+        app.home.following_ids = remember_first(app.home.following_ids, id, op == FOLLOW)
+        if op == UNFOLLOW {
+            let kept: Vec<ArtistUpdate> = []
+            for row in app.sync.updates { if app.browse.people[row.person].id != id { kept.push(row) } }
+            app.sync.updates = move kept
+        }
+        for p in 0..app.browse.people.len() {
+            if app.browse.people[p].id == id {
+                app.browse.people[p].followers = updated_count(app.browse.people[p].followers, op == FOLLOW)
+            }
+        }
+        if std.mem.take(mut app.social.person) is .Some(profile) {
+            let person = profile.clone()
+            let add = op == FOLLOW
+            person.followers = updated_count(person.followers, add)
+            for p in 0..app.browse.people.len() {
+                if app.browse.people[p].id == app.web_user {
+                    app.browse.people[p].following = updated_count(app.browse.people[p].following, add)
+                    app.browse.people[p].tabs[8] = Listing {}
+                }
+            }
+            for i in 0..app.home.cards.len() {
+                if app.home.cards[i].url == person.url { app.home.cards[i].followers = person.followers }
+                if app.home.cards[i].url == person.url && app.home.cards[i].group == "following" && !add {
+                    app.home.cards[i].group = "unfollowed"
+                }
+            }
+            if add { person.group = "following"; merge_cards(mut app.home, [move person]) }
+        }
+        notify(mut app, if op == FOLLOW { "Following artist" } else { "Unfollowed artist" })
+    } else if index_of(app, id) is .Some(n) {
+        let stats = song_stats(app, n)
+        if !app.songs[n].private_upload && (op == LIKE || op == UNLIKE || op == REPOST || op == UNREPOST) {
+            let tab: u64 = if op == LIKE || op == UNLIKE { 6 } else { 5 }
+            let add = op == LIKE || op == REPOST
+            for i in 0..app.browse.people.len() {
+                if app.browse.people[i].id != app.web_user { continue }
+                if app.detail.id == id {
+                    let which: u64 = if tab == 6 { 0 } else { 1 }
+                    let people = remember_first(app.detail.listeners[which].people, i, add)
+                    app.detail.listeners[which].people = move people
+                }
+                if tab == 6 { app.browse.people[i].likes = updated_count(app.browse.people[i].likes, add) }
+                let entries = remember_first(app.browse.people[i].tabs[tab].songs, n, add)
+                app.browse.people[i].tabs[tab].songs = move entries
+            }
+        }
+        if (op == COMMENT || op == REMOVE_COMMENT) && id == app.detail.id && app.detail.discussion {
+            // Discard a page read that started before this confirmed edit.
+            app.jobs[COMMENTS] = 0
+        }
+        if op == COMMENT {
+            apply_comment(mut app, id, cid)
+            notify(mut app, "Comment posted")
+        } else if op == REMOVE_COMMENT {
+            remove_receipt(mut app, id, cid)
+            notify(mut app, "Comment deleted")
+        } else if op == LIKE || op == UNLIKE {
+            let add = op == LIKE
+            app.prefs.likes = without(app.prefs.likes, id)
+            app.prefs.unlikes = without(app.prefs.unlikes, id)
+            app.songs[n].liked = add
+            if !app.songs[n].private_upload { app.home.likes = remember_first(app.home.likes, id, add) }
+            app.home.liked_ids = remember_first(app.home.liked_ids, id, add)
+            app.home.likes_total = updated_count(app.home.likes_total, add)
+            app.social.liked = remember_first(app.social.liked, id, add)
+            app.social.unliked = remember_first(app.social.unliked, id, !add)
+            notify(mut app, if add { "Added to your SoundCloud likes" } else { "Removed from SoundCloud likes" })
+        } else {
+            app.home.reposts = remember_first(app.home.reposts, id, op == REPOST)
+            notify(mut app, if op == REPOST { "Reposted on SoundCloud" } else { "Repost removed" })
+        }
+        if stats is .Some(previous) {
+            let s = previous
+            if op == COMMENT || op == REMOVE_COMMENT { s.comments = updated_count(s.comments, op == COMMENT) }
+            else if op == LIKE || op == UNLIKE { s.likes = updated_count(s.likes, op == LIKE) }
+            else { s.reposts = updated_count(s.reposts, op == REPOST) }
+            app.songs[n].stats = .Some(s)
+            if app.songs[n].private_upload { return }
+            let mut_index = for i in 0..app.home.stats.len() {
+                if app.home.stats[i].id == id { app.home.stats[i] = s; break true }
+            } else { false }
+            if !mut_index { app.home.stats.push(s) }
+        }
+    }
+    cache_web_library(app) catch { std.sys.IoError { .. } => { app.error = "Saved on SoundCloud. Local cache unavailable." } }
+}
+
+priv fn social_tick(mut app: App, now: u64) -> bool needs { Desktop, std.sys.Fs } {
+    let refresh = false
+    if app.flash_until > 0 && now >= app.flash_until {
+        app.flash_until = 0
+        app.flash = ""
+        refresh = true
+    }
+    if app.social.op == 0 || app.api { return refresh }
+    let cid: u64 = 0
+    let status = Desktop.site_status(app.profile, app.web_user, mut cid)
+    if status == 0 && now < app.social.deadline { return refresh }
+    if app.web_mode == 15 {
+        if status == 0 || status == 598 || status == 599 { finish_web(mut app) }
+        else { app.sync.release = now + 90000000000 }
+    }
+    if app.social.op == PUBLISH && status >= 200 && status < 300 && cid > 0 { Desktop.discard_upload() }
+    change_complete(mut app, if status == 0 { 598 } else { status }, cid)
+    true
+}

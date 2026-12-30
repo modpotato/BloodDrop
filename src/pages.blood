@@ -1,0 +1,203 @@
+namespace blooddrop
+
+priv fn title_for(page: Page) -> str {
+    match page {
+        .Library => "All tracks", .Feed => "Feed", .Likes => "Liked tracks", .History => "Recently played",
+        .Files => "Local files", .Search => "Search", .Queue => "Queue",
+        .Profile => "Profile", _ => "Home"
+    }
+}
+
+priv fn row(mut c: Canvas, app: App, x: i32, y: i32, w: i32, n: u64) needs { Desktop } {
+    if y >= c.bottom || y + 64 < c.clip_top { return }
+    let active = !app.standby && current(app) == n
+    let song = app.songs[n]
+    let moving: Option<u64> = if app.page == .Queue { upcoming(app, n) } else { .None }
+    let inset = if moving.is_some() { 30 } else { 0 }
+    c.list_rows.push(Hit { x: x - 7, y, w: w + 14, h: 63, action: .Select(n) })
+    let hover = hit(mut c, x - 7, y, w + 14, 63, .Select(n))
+    if hover { Desktop.box(x - 7, y, w + 14, 63, 7, HOVER) }
+    cover(song, x, y + 7, 49, 6)
+    if hover || (active && app.playing) {
+        Desktop.shade(x, y + 7, 49, 49, 6, 0x99000000, 0x99000000)
+        if playable(app, n) { play_shape(x + 24, y + 31, 16, active && app.playing, WHITE) }
+        else { Desktop.glyph(x + 24, y + 31, 18, I_ARROW_UP_RIGHT, WHITE) }
+    }
+    let stats = song_stats(app, n)
+    let metrics = w > 745 && stats.is_some()
+    let end = (if metrics { x + w - 388 } else { x + w - 183 }) - inset
+    let width = end - x - 62
+    let title = hit(mut c, x + 62, y + 6, width, 26, .Go(.Detail(n)))
+    let artist = can_stream(song) && hit(mut c, x + 62, y + 32, width, 23, .Artist(n))
+    text(x + 63, y + 7, width, 24, 15, 1, if active || title { RED } else { WHITE }, song.title)
+    text(x + 63, y + 32, width, 21, 13, 0, if artist { WHITE } else { MUTED }, song.artist)
+    if metrics {
+        if stats is .Some(stat) { track_metrics(mut c, end + 3, y + 20, 215, stat, .Go(.Detail(n))) }
+    }
+    let duration = if active && app.length > 0 { app.length } else { song.duration }
+    if duration > 0 { right(x + w - 155 - inset, y, 52, 62, 13, MUTED, time_label(duration)) }
+    heart(mut c, x + w - 73, y + 31, app, n)
+    if moving is .Some(i) {
+        queue_grip(mut c, i, x, y, w, 66, x + w - 109)
+        icon(mut c, x + w - 21, y + 31, I_X, 17, SOFT, .QueueRemove(i))
+        return
+    }
+    icon(mut c, x + w - 21, y + 31, I_ELLIPSIS, 19, SOFT, .TrackMenu(n))
+}
+
+priv fn primary(mut c: Canvas, x: i32, y: i32, w: i32, caption: str, glyph: i32, action: Action) needs { Desktop } {
+    let over = hit(mut c, x, y, w, 40, action)
+    Desktop.box(x, y, w, 40, 20, if over { BUTTON_HOT } else { BUTTON })
+    Desktop.glyph(x + 23, y + 20, 17, glyph, ON_BUTTON)
+    text(x + 42, y, w - 51, 40, 14, 2, ON_BUTTON, caption)
+}
+
+priv fn collection(mut c: Canvas, app: App, page: Page, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let list = visible_rows(app, page)
+    let top = y
+    let library = page is .Library | .Likes | .History
+    if library {
+        library_strip(mut c, page, x, top, w)
+        top += 62
+    }
+    let busy = app.due > 0 || app.cloud.pending != 0
+    let kind = cloud_kind(page)
+    let title = if page == .Cloud { cloud_title(app.cloud.kind) } else if page == .Queue { "Play queue" } else { title_for(page) }
+    let right_space = if page == .Files || (kind > 0 && app.web_user > 0 && !app.offline) { 145 } else { 0 }
+    let field = if filterable(page) { std.num.clamp(w - right_space - 225, 145, 322) } else { 0 }
+    let title_width = if field > 0 { w - field - right_space - 10 } else { w - 172 }
+    text(x, top, title_width, 39, 26, 2, WHITE, title)
+    if field > 0 { filter_field(mut c, app, x + w - field - right_space, top + 2, field) }
+    if kind > 0 && app.web_user > 0 && !app.offline {
+        muted_button(mut c, x + w - 128, top + 2, 128, I_REFRESH_CW, if busy { "Syncing…" } else { "Refresh" },
+            if busy { .None } else { .Fetch(kind) })
+    }
+    if page == .Files { fill_button(mut c, x + w - 133, top + 3, 133, I_PLUS, "Add music", .System(4)) }
+    if page == .Queue && list.len() > app.prefs.cursor + 1 {
+        muted_button(mut c, x + w - 161, top + 3, 161, I_TRASH_2, "Clear up next", .EmptyQueue)
+    }
+    top += 55
+    if list.is_empty() && filterable(page) && !app.browse.filter.text.trim().is_empty() {
+        top += content_message(mut c, x, top, w, I_SEARCH, "No matching tracks", "Try another title or artist in this collection.", "Clear filter", .ClearFilter)
+        top += page_button(mut c, app, kind, x, top, w)
+        return top - y + 22
+    }
+    if list.is_empty() {
+        if page != .Files && page != .Queue && (busy || (page == .Likes && (app.jobs[PUBLIC_LIKES] > 0 || app.jobs[LIKE_METADATA] > 0))) {
+            skeleton(x, top, w, 5)
+            return top + 343 - y
+        }
+        if page == .Queue {
+            top += content_message(mut c, x, top, w, I_LIST_MUSIC, "Your queue is empty", "Use the track menu to add songs and choose what plays next.", if app.offline { "Local files" } else { "Find music" }, if app.offline { .Go(.Files) } else { .Search })
+        } else if page == .Files {
+            top += content_message(mut c, x, top, w, I_FOLDER_OPEN, "Add your local music", "Drop MP3 or WAV files here, or choose them from your computer.", "Choose files", .System(4))
+        } else if page == .Feed && app.web_user == 0 {
+            top += content_message(mut c, x, top, w, I_RADIO, "Hear the artists you follow", "Sign in to see new tracks and reposts in your feed.", "Sign in", .Go(.Accounts))
+        } else if page == .Feed {
+            top += content_message(mut c, x, top, w, I_RADIO, "No new posts", "Follow artists to see their uploads and reposts here.", "Discover artists", .Go(.Suggested))
+        } else if page == .History {
+            top += content_message(mut c, x, top, w, I_HISTORY, "Nothing played yet", "Tracks you listen to will appear here.", "Discover music", .Go(.Home))
+        } else if page == .Likes && app.web_user != 0 && (app.home.likes_total > 0 || app.sync.failed[22] || app.reconnect) {
+            if app.offline {
+                top += content_message(mut c, x, top, w, I_CLOUD_OFF, "Your likes are online", "Connect to SoundCloud to load more liked tracks.", "Go online", .Offline)
+            } else if app.reconnect {
+                top += content_message(mut c, x, top, w, I_CLOUD_OFF, "Reconnect to see your likes", "Check the account selected in BloodDrop.", "Reconnect", .Web(9))
+            } else if page_next(app, 2) != .None {
+                let failed = app.sync.lookup.failed
+                top += content_message(mut c, x, top, w, I_HEART, if failed { "Couldn’t load track details" } else { "No public tracks on this page" },
+                    "Some liked tracks may be private or unavailable.", if failed { "Try again" } else { "Load more" }, page_next(app, 2))
+            } else if app.sync.loaded[31] && !app.sync.failed[22] {
+                top += content_message(mut c, x, top, w, I_HEART, "No public likes to show", "Private or unavailable tracks are included in your SoundCloud total.", "Discover music", .Go(.Home))
+            } else {
+                top += content_message(mut c, x, top, w, I_HEART, "Couldn’t load your liked tracks", "SoundCloud returned no public tracks for this account.", "Try again", .Fetch(2))
+            }
+        } else if page == .Likes {
+            top += content_message(mut c, x, top, w, I_HEART, "Your liked tracks", "Use the heart on a track to find it here.", if app.web_user == 0 { "Sign in" } else { "Find a track" }, if app.web_user == 0 { .Go(.Accounts) } else { .Search })
+        } else {
+            top += content_message(mut c, x, top, w, I_LIBRARY, "Build your library", "Your saved tracks and local audio appear here.", "Find music", .Search)
+        }
+        if !app.offline { top += shelf(mut c, app, 4, x, top + 25, w) + 25 }
+        return top - y + 22
+    }
+    if page == .Feed {
+        top += feed_list(mut c, app, list, x, top, w)
+    } else if page == .Queue {
+        let n = current(app)
+        title_line(mut c, x, top, w, "Now playing", I_AUDIO_LINES, .None)
+        top += 42
+        top += feed_item(mut c, app, n, x, top, w)
+        top += 19
+        let start = app.prefs.cursor + 1
+        let count = list.len() - start
+        title_line(mut c, x, top, w, "Up next   ·   $count", I_LIST_MUSIC, .None)
+        top += 39
+        if count == 0 {
+            text(x, top, w - 155, 48, 14, 0, MUTED, "You’ve reached the end of the queue.")
+            muted_button(mut c, x + w - 142, top + 8, 142, I_SEARCH, "Find music", .Search)
+            top += 65
+        }
+        for i in start..list.len() { row(mut c, app, x, top, w, list[i]); top += 66 }
+        if app.prefs.cursor > 0 {
+            top += 18
+            title_line(mut c, x, top, w, "Played earlier", I_HISTORY, .None)
+            top += 41
+            for i in 0..app.prefs.cursor { row(mut c, app, x, top, w, list[i]); top += 66 }
+        }
+    } else {
+        collection_controls(mut c, app, list, x, top, w, library || page == .Files)
+        top += 53
+        top += track_rows(mut c, app, list, x, top, w)
+    }
+    top += page_button(mut c, app, kind, x, top, w)
+    top - y + 16
+}
+
+priv fn setting(mut c: Canvas, x: i32, y: i32, w: i32, caption: str, on: bool, action: Action) needs { Desktop } {
+    let hover = hit(mut c, x, y, w, 42, action)
+    text(x, y, w - 66, 42, 15, 1, if hover { WHITE } else { SOFT }, caption)
+    Desktop.box(x + w - 42, y + 10, 42, 22, 11, if on { RED } else { TRACK_BASE })
+    Desktop.box(x + w - (if on { 20 } else { 39 }), y + 13, 16, 16, 8, WHITE)
+}
+
+
+priv fn body(mut c: Canvas, app: App) needs { Desktop } {
+    let pad = if c.w < 1200 { 18 } else { 24 }
+    let x = c.side + pad
+    let w = c.w - x - pad - c.rail
+    let y = 36 - app.scroll
+    c.clip_top = 32
+    c.clip_end = c.bottom
+    Desktop.clip(c.side, 32, c.w - c.side - c.rail, if app.page is .Detail(_) { c.bottom - 32 } else { c.h - 32 })
+    let total = match app.page {
+        .Search | .Results(_, _) => search_page(mut c, app, x, y, w),
+        .Home => gallery(mut c, app, x, y, w),
+        .Playlists | .Albums => library_sets(mut c, app, x, y, w),
+        .Stations => {
+            library_strip(mut c, app.page, x, y, w)
+            gallery(mut c, app, x, y + 63, w) + 63
+        },
+        .Upload => upload_page(mut c, app, x, y, w),
+        .Share(n) => share_page(mut c, app, n, x, y, w),
+        .OwnSet(id) => own_set_page(mut c, app, id, x, y, w),
+        .PickSet(n) => picker_page(mut c, app, n, x, y, w),
+        .Discover(k) => playlist_page(mut c, app, k, x, y, w),
+        .Accounts | .Settings | .Keys | .Appearance => preferences(mut c, app, x, y, w),
+        .Messages | .Conversation(_) | .Notifications => inbox_page(mut c, app, x, y, w),
+        .Following | .Suggested => people_page(mut c, app, x, y, w),
+        .Profile => local_profile(mut c, app, x, y, w),
+        .Insights => insights(mut c, app, x, y, w),
+        .Detail(n) => detail(mut c, app, n, x, y, w),
+        .Audience(n, tab) => audience_page(mut c, app, n, tab, x, y, w),
+        .Creator(p, tab) => creator_page(mut c, app, p, tab, x, y, w),
+        _ => collection(mut c, app, app.page, x, y, w)
+    }
+    c.max_scroll = std.num.max(0, total + 54 - c.bottom)
+    if c.max_scroll > 0 && app.scroll > 0 {
+        let span = c.bottom - 53
+        let thumb = std.num.max(32, span * span / (span + c.max_scroll))
+        Desktop.box(c.w - c.rail - 7, 40 + (span - thumb) * app.scroll / c.max_scroll, 3, thumb, 2, BORDER)
+    }
+    c.clip_top = 0
+    c.clip_end = c.h
+    Desktop.clip(0, 0, 0, 0)
+}

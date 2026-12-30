@@ -1,0 +1,11 @@
+* text=auto eol=lf
+*.dll binary
+*.ico binary
+*.ttf binary
+*.png binary
+*.bmp binary
+*.jpg binary
+*.ps1 text eol=crlf
+native/webview2/** linguist-vendored -text -whitespace
+assets/** linguist-generated
+docs/** linguist-documentation

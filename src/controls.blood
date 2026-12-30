@@ -1,0 +1,296 @@
+namespace blooddrop
+
+@derive(Copy, Eq)
+priv enum Action {
+    None, Go(Page), Back, Forward, Search, Clear, System(i32), Menu(i32), Site(i32),
+    Cycle { shelf: u64, count: u64, step: u64 }, Visit(u64), Wave, Glass, PlayPage(Page), CancelSet,
+    Select(u64), Like(u64), QueueAdd(u64), QueueRemove(u64), QueueDrag(u64), TrackMenu(u64), CopyAt(u64), PlayNext(u64),
+    ShowQueue, Jump(u64), Play, Prev, Next, Mute, Shuffle, Repeat,
+    Scrub(u64), Mark(u64), Timestamp(u64, u64), CopyLink(u64), Expand, SortComments, RefreshComments, Uploader, RetryDetail,
+    WriteComment(u64), ToggleTime(u64), PostComment(u64), Repost(u64), ApiConnect, MoreComments, MoreLikes,
+    Person(u64), Follow(u64), CopyArtist(u64), CopySet(u64), EmptyQueue, MoreResults, RetryBrowse, ArtistBio(u64),
+    CommentAuthor(u64), Reply(u64), React(u64), AskRemove(u64), RemoveComment(u64), SearchSubmit, SearchFocus, Filter, ClearFilter, PlayAll(Page, bool), Order, Grid, Read(i32, bool),
+    MessageEdit, MessageSend, MessageLink(u64, u64), MyTracks, FindRecipient, ShareTime, ShareWith(u64), CopyShare, SaveSet(u64), RepostSet(u64),
+    PickSet(u64), SetName, TogglePrivacy, SubmitSet(u64),
+    ChooseUpload, UploadField(u64), DiscardUpload, Publish, UploadPrivacy, FollowCard(u64),
+    Seek, Volume, Dismiss, Fetch(i32), Switch(u64), Artist(u64), Offline, Web(i32), Theme(Edit)
+}
+
+@derive(Copy)
+priv struct Hit {
+    x: i32 = 0, y: i32 = 0, w: i32 = 0, h: i32 = 0, action: Action = .None
+}
+
+priv struct Canvas {
+    composer: Hit = Hit {}
+    active_wave: Hit = Hit {}
+    waves: Vec<u64> = []
+    w: i32 = 0, h: i32 = 0, side: i32 = 210, rail: i32 = 0, bottom: i32 = 0,
+    mx: i32 = -1, my: i32 = -1,
+    anchor_x: i32 = 0, anchor_y: i32 = 0,
+    hits: Vec<Hit> = [], pressed: Hit = Hit {},
+    list_rows: Vec<Hit> = []
+    max_scroll: i32 = 0, max_queue: i32 = 0,
+    clip_top: i32 = 0, clip_end: i32 = 0
+}
+
+priv fn inside(c: Canvas, x: i32, y: i32, w: i32, h: i32) -> bool {
+    c.mx >= x && c.mx < x + w && c.my >= y && c.my < y + h
+}
+
+priv fn hit(mut c: Canvas, x: i32, y: i32, w: i32, h: i32, action: Action) -> bool {
+    let top = std.num.max(c.clip_top, y)
+    let end = std.num.min(c.clip_end, y + h)
+    if end <= top { return false }
+    c.hits.push(Hit { x, y: top, w, h: end - top, action })
+    inside(c, x, top, w, end - top)
+}
+
+priv fn target(c: Canvas) -> Hit {
+    let i = c.hits.len()
+    while i > 0 {
+        i -= 1
+        let r = c.hits[i]
+        if inside(c, r.x, r.y, r.w, r.h) { return r }
+    }
+    Hit {}
+}
+
+priv fn icon(mut c: Canvas, x: i32, y: i32, code: i32, size: i32, color: u32, action: Action) needs { Desktop } {
+    let over = hit(mut c, x - 16, y - 16, 32, 32, action)
+    if over { Desktop.box(x - 16, y - 16, 32, 32, 8, HOVER) }
+    Desktop.glyph(x, y, size, code, if over && color != RED { WHITE } else { color })
+}
+
+priv fn saving_like(app: App, n: u64) -> bool {
+    (app.social.op == LIKE || app.social.op == UNLIKE) && app.social.target == app.songs[n].id
+}
+
+priv fn heart(mut c: Canvas, x: i32, y: i32, app: App, n: u64) needs { Desktop } {
+    if !can_like(app, n) { return }
+    let busy = saving_like(app, n)
+    let hot = hit(mut c, x - 16, y - 16, 32, 32, if busy { .None } else { .Like(n) })
+    if hot { Desktop.box(x - 16, y - 16, 32, 32, 8, HOVER) }
+    if busy { Desktop.glyph(x, y, 16, I_REFRESH_CW, MUTED); return }
+    let liked = has_like(app, n)
+    Desktop.heart(x, y, 18, if liked { 1 } else { 0 }, if liked { HEART } else if hot { WHITE } else { MUTED })
+}
+
+priv fn play_shape(x: i32, y: i32, size: i32, playing: bool, color: u32) needs { Desktop } {
+    if playing {
+        Desktop.box(x - size / 2 + 1, y - size / 2, size / 3, size, 1, color)
+        Desktop.box(x + size / 2 - size / 3 - 1, y - size / 2, size / 3, size, 1, color)
+    } else { Desktop.tri(x + 1, y, size, 1, color) }
+}
+
+priv fn cover(t: Track, x: i32, y: i32, size: i32, r: i32) needs { Desktop } {
+    if t.private_upload {
+        Desktop.shade(x, y, size, size, r, SELECTED, CARD_RIGHT)
+        Desktop.glyph(x + size / 2, y + size / 2, size / 3, I_LOCK, SOFT)
+        return
+    }
+    if !t.cover.is_empty() && image(x, y, size, size, r, -1, t.cover) { return }
+    if !t.local_cover.is_empty() && image(x, y, size, size, r, -1, t.local_cover) { return }
+    if t.cover.is_empty() && !t.portrait.is_empty() && image(x, y, size, size, r, -1, t.portrait) { return }
+    if t.id < LOCAL_BASE && t.cover.is_empty() && t.portrait.is_empty() {
+        monogram(t.artist, x, y, size, r)
+        return
+    }
+    let a: Vec<u32> = [0xff483469, 0xff23496a, 0xff674235, 0xff476657, 0xff69334a]
+    let b: Vec<u32> = [0xff251630, 0xff12243a, 0xff34161c, 0xff1a2e2a, 0xff321d34]
+    let i = t.id % 5
+    Desktop.shade(x, y, size, size, r, a[i], b[i])
+    Desktop.glyph(x + size / 2, y + size / 2, size / 3, I_DISC_3, SOFT)
+}
+
+priv fn brand_bounds(side: i32) -> Hit {
+    let x = if side >= 188 { 16 } else { 7 }
+    Hit { x, y: 5, w: std.num.min(176, side - x - 8), h: 45, action: .Go(.Home) }
+}
+
+priv fn brand_link(mut c: Canvas) -> bool {
+    let b = brand_bounds(c.side)
+    hit(mut c, b.x, b.y, b.w, b.h, b.action)
+}
+
+priv fn brand(mut c: Canvas) needs { Desktop } {
+    let b = brand_bounds(c.side)
+    let x = b.x + 7
+    let y = b.y + 4
+    let size = if c.side >= 188 { 20 } else { 18 }
+    let hot = brand_link(mut c)
+    Desktop.drop(x, y, if hot { BUTTON_HOT } else { LOGO })
+    let sizes: Vec<i32> = [6, 12, 19, 10, 6]
+    for i in 0..5u64 {
+        let h = sizes[i]
+        Desktop.box(x + 7 + i.to_i32() * 4, y + 21 - h / 2, 2, h, 1, WHITE)
+    }
+    text(x + 41, y, b.w - 48, 35, size, 2, if hot { RED } else { WHITE }, "BloodDrop")
+}
+
+priv fn account_name(app: App) -> str {
+    if app.user.is_empty() { "Local" } else { app.user.clone() }
+}
+
+priv fn library_links(mut c: Canvas, app: App) needs { Desktop } {
+    let start = if app.style.values[12] > 0 { 428 } else { 368 }
+    let room = c.bottom - 114 - start
+    if room < 99 { return }
+    let width = c.side - 18
+    let labels = ["Likes", "Playlists", "Albums", "Following", "History", "Stations", "Queue"]
+    let pages: Vec<Page> = [.Likes, .Playlists, .Albums, .Following, .History, .Stations, .Queue]
+    let symbols: Vec<i32> = [I_HEART, I_LIST_MUSIC, I_ALBUM, I_USERS, I_HISTORY, I_RADIO, I_LIST_END]
+    let spacing = std.num.clamp((room - 22) / 7, 29, 38)
+    text(22, start, width - 38, 18, 11, 2, MUTED, "YOUR LIBRARY")
+    for i in 0..labels.len() {
+        let top = start + 25 + i.to_i32() * spacing
+        if top + 29 > c.bottom - 103 { break }
+        let active = app.page == pages[i]
+        let hot = hit(mut c, 9, top, width, 29, .Go(pages[i]))
+        if hot || active { Desktop.box(9, top, width, 29, 6, if active { SURFACE } else { HOVER }) }
+        Desktop.glyph(31, top + 15, 15, symbols[i], if active { RED } else { MUTED })
+        text(50, top, width - 80, 29, 13, 1, if hot || active { WHITE } else { SOFT }, labels[i])
+        let count = match pages[i] {
+            .Likes => app.home.likes_total, .Following => app.home.following_ids.len(), .Queue => if app.standby { 0 } else { app.prefs.queue.len() }, _ => 0
+        }
+        if count > 0 { right(width - 46, top, 44, 29, 11, MUTED, compact(count)) }
+    }
+}
+
+priv fn nav(mut c: Canvas, page: Page, dest: Page, y: i32, code: i32, name: str) needs { Desktop } {
+    let selected = page == dest || (c.bottom < 640 && dest == .Library && page is .Likes | .Files | .History | .Playlists | .Albums | .Stations | .Following)
+    let w = c.side - 19
+    let over = hit(mut c, 9, y, w, 37, .Go(dest))
+    if selected {
+        Desktop.shade(9, y, w, 37, 4, SELECTED, 0x00111111)
+        Desktop.box(9, y, 3, 37, 1, RED)
+    } else if over { Desktop.box(9, y, w, 37, 6, HOVER) }
+    let ink = if selected || over { WHITE } else { SOFT }
+    Desktop.glyph(35, y + 18, 18, code, ink)
+    text(54, y, w - 48, 37, 15, 1, ink, name)
+}
+
+priv fn avatar(app: App) -> str {
+    if !app.home.avatar.is_empty() { return app.home.avatar.clone() }
+    "${profile_dir(app.profile)}/library/avatar.jpg"
+}
+
+priv fn sidebar(mut c: Canvas, app: App) needs { Desktop } {
+    let w = c.side - 18
+    let full = c.side >= 188
+    brand(mut c)
+    Desktop.box(9, 58, w, 82, 8, BORDER)
+    Desktop.shade(10, 59, w - 2, 80, 7, CARD_LEFT, CARD_RIGHT)
+    let open = hit(mut c, 10, 59, w - 2, 37, .Menu(1))
+    if open || app.menu == 1 { Desktop.box(10, 59, w - 2, 37, 7, PANEL) }
+    if app.user.is_empty() || !image(19, 66, 23, 23, 12, -1, avatar(app)) {
+        Desktop.box(19, 66, 23, 23, 12, SELECTED)
+        Desktop.glyph(30, 78, 15, I_USER, WHITE)
+    }
+    text(51, 59, w - 77, 37, 13, 1, WHITE, account_name(app))
+    Desktop.glyph(w - 9, 77, 16, if app.menu == 1 { I_UP } else { I_CHEVRON_DOWN }, SOFT)
+    icon(mut c, 30, 118, I_BELL, 17, if app.page == .Notifications { RED } else { SOFT }, .Go(.Notifications))
+    icon(mut c, if full { 71 } else { 63 }, 118, I_MAIL, 18, if app.page is .Messages | .Conversation(_) { RED } else { SOFT }, .Go(.Messages))
+    let upload_x = if full { 94 } else { 80 }
+    let hover = hit(mut c, upload_x, 101, 56, 33, .Go(.Upload))
+    center(upload_x, 101, 56, 33, 13, 1, if app.page == .Upload || app.social.op == PUBLISH { RED } else if hover { WHITE } else { SOFT }, if app.social.op == PUBLISH { "Sending" } else { "Upload" })
+    icon(mut c, w - 10, 118, I_ELLIPSIS, 20, SOFT, .Menu(2))
+    nav(mut c, app.page, .Home, 152, I_HOUSE, "Home")
+    nav(mut c, app.page, .Feed, 205, I_INBOX, "Feed")
+    nav(mut c, app.page, .Library, 258, I_LIBRARY_BIG, "Library")
+    let active = hit(mut c, 9, 309, w, 31, .Search)
+    Desktop.box(9, 309, w, 31, 6, if app.editing { RED } else if active { MUTED } else { BORDER })
+    Desktop.box(10, 310, w - 2, 29, 5, SURFACE)
+    if app.query.is_empty() && !app.editing {
+        text(17, 309, w - 45, 31, 13, 0, MUTED, "Search")
+        Desktop.glyph(w - 8, 324, 15, I_SEARCH, SOFT)
+    } else {
+        if app.editing { paint_field(17, 311, w - 45, 27, 13, app.query, app.search_edit.caret, app.search_edit.select_all) }
+        else { text(17, 309, w - 45, 31, 13, 0, WHITE, app.query) }
+        icon(mut c, w - 8, 324, I_X, 14, SOFT, .Clear)
+    }
+    library_links(mut c, app)
+    if c.bottom > 467 {
+        let busy = (app.due > 0 && app.sync.op != REACTIONS) || app.cloud.pending != 0
+        let action = if app.offline { Action.Offline } else if busy { Action.None } else if app.reconnect { Action.Web(9) } else if app.web_user == 0 { Action.Web(0) } else { Action.Web(8) }
+        let label = if app.offline { "Go online" } else if busy { "Loading ${stage_label(app.stage)}…" } else if app.reconnect { "Reconnect" }
+                    else if app.web_user == 0 { if app.home.handle.is_empty() { "Sign in" } else { "Connect account" } } else { "Refresh library" }
+        let hover = hit(mut c, 10, c.bottom - 90, w, 35, action)
+        if hover { Desktop.box(10, c.bottom - 90, w, 35, 6, HOVER) }
+        Desktop.glyph(30, c.bottom - 73, 17, if app.offline { I_CLOUD_OFF } else if app.web_user > 0 { I_REFRESH_CW } else { I_CLOUD }, if busy || app.web_user > 0 { RED } else { MUTED })
+        text(49, c.bottom - 90, w - 43, 35, 13, 1, SOFT, label)
+        let hot = hit(mut c, 10, c.bottom - 51, w, 35, .Go(.Files))
+        if hot { Desktop.box(10, c.bottom - 51, w, 35, 6, HOVER) }
+        Desktop.glyph(30, c.bottom - 34, 16, I_FOLDER_OPEN, MUTED)
+        text(49, c.bottom - 51, w - 78, 35, 13, 1, SOFT, "Local files")
+        icon(mut c, w - 8, c.bottom - 34, I_PLUS, 16, MUTED, .System(4))
+    }
+}
+
+priv fn toolbar(mut c: Canvas, app: App) needs { Desktop } {
+    let l = c.side + 21
+    let b = brand_bounds(c.side)
+    Desktop.header(b.x, b.y, b.w, if app.back.is_empty() { 0 } else { l }, if app.forward.is_empty() { 0 } else { l + 33 })
+    if !app.back.is_empty() { icon(mut c, l, 17, I_CHEVRON_LEFT, 17, SOFT, .Back) }
+    if !app.forward.is_empty() { icon(mut c, l + 33, 17, I_CHEVRON_RIGHT, 17, SOFT, .Forward) }
+    icon(mut c, c.w - 99, 18, I_MINUS, 15, MUTED, .System(1))
+    icon(mut c, c.w - 60, 18, I_SQUARE, 12, MUTED, .System(2))
+    icon(mut c, c.w - 21, 18, I_X, 16, MUTED, .System(3))
+}
+
+priv fn option(mut c: Canvas, x: i32, y: i32, w: i32, title: str, glyph: i32, action: Action) needs { Desktop } {
+    let hover = hit(mut c, x, y, w, 26, action)
+    if hover { Desktop.box(x + 3, y, w - 6, 26, 4, HOVER) }
+    if glyph != 0 { Desktop.glyph(x + 17, y + 13, 14, glyph, SOFT) }
+    let tx = if glyph != 0 { 34 } else { 12 }
+    text(x + tx, y, w - tx - 6, 26, 13, 0, if hover { WHITE } else { SOFT }, title)
+}
+
+priv fn popup(mut c: Canvas, app: App) needs { Desktop } {
+    if app.menu == 0 { return }
+    if app.menu == 3 { track_menu(mut c, app); return }
+    let profile = app.menu == 1
+    let x = if profile { 9 } else { c.side - 162 }
+    let y = if profile { 95 } else { 136 }
+    let w = if profile { 158 } else { 151 }
+    let visible = std.num.min(std.num.max(0, app.accounts.len().to_i32() - 1), std.num.max(0, (c.bottom - y - 314) / 26))
+    let h = if profile { 303 + visible * 26 } else { 258 }
+    c.hits.clear()
+    let _ = hit(mut c, 0, 0, c.w, c.h, .Dismiss)
+    let _ = brand_link(mut c)
+    Desktop.shade(x - 3, y - 2, w + 8, h + 8, 12, 0x55000000, 0x55000000)
+    Desktop.box(x, y, w, h, 9, BORDER)
+    Desktop.shade(x + 1, y + 1, w - 2, h - 2, 8, MENU, PANEL)
+    if profile {
+        option(mut c, x, y + 5, w, "Profile", I_USER, .Go(.Profile))
+        option(mut c, x, y + 31, w, "Likes", I_HEART, .Go(.Likes))
+        option(mut c, x, y + 57, w, "Playlists", I_ALBUM, .Go(.Playlists))
+        option(mut c, x, y + 83, w, "Stations", I_RADIO, .Go(.Stations))
+        option(mut c, x, y + 109, w, "Following", I_CHECK_USER, .Go(.Following))
+        option(mut c, x, y + 135, w, "Who to follow", I_FOLLOW, .Go(.Suggested))
+        option(mut c, x, y + 161, w, "Tracks", I_AUDIO_LINES, .MyTracks)
+        option(mut c, x, y + 187, w, "Insights", I_CHART, .Go(.Insights))
+        Desktop.box(x + 1, y + 217, w - 2, 1, 0, EDGE)
+        option(mut c, x, y + 221, w, "Listening history", I_HISTORY, .Go(.History))
+        option(mut c, x, y + 247, w, if app.web_user == 0 { "Sign in" } else { "Manage accounts" }, I_CLOUD, if app.web_user == 0 { .Web(0) } else { .Go(.Accounts) })
+        option(mut c, x, y + 273, w, "Add account", I_PLUS, .Go(.Accounts))
+        let top = y + 299
+        for a in app.accounts {
+            if a.key == app.profile || top + 26 > y + h { continue }
+            option(mut c, x, top, w, a.name, I_USER, .Switch(a.key))
+            top += 26
+        }
+    } else {
+        option(mut c, x, y + 5, w, "About SoundCloud", 0, .Site(3))
+        option(mut c, x, y + 31, w, "Legal", 0, .Site(4))
+        option(mut c, x, y + 57, w, "Copyright", 0, .Site(5))
+        option(mut c, x, y + 83, w, "Appearance", 0, .Go(.Appearance))
+        option(mut c, x, y + 109, w, "Developers", 0, .Site(7))
+        Desktop.box(x + 1, y + 139, w - 2, 1, 0, EDGE)
+        option(mut c, x, y + 144, w, "Keyboard shortcuts", 0, .Go(.Keys))
+        option(mut c, x, y + 170, w, "Add local music", 0, .System(4))
+        option(mut c, x, y + 196, w, "Settings", 0, .Go(.Settings))
+        if app.web_user == 0 { option(mut c, x, y + 222, w, "Exit BloodDrop", 0, .System(3)) }
+        else { option(mut c, x, y + 222, w, "Sign out", 0, .Web(7)) }
+    }
+}

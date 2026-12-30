@@ -1,0 +1,34 @@
+namespace blooddrop
+
+test "Custom remembers exact colors and layout after a preset switch" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".local")?
+        let theme = read_appearance()
+        assert theme.mode == 0 && valid_style(theme.custom) && valid_style(preset(1))
+        theme.custom.colors[7] = 0x01fe4d
+        theme.custom.values[6] = 3
+        theme.mode = 1
+        std.sys.write_text(".local/appearance.json", std.json.encode(theme))?
+        let app = restore_profile(0)
+        assert app.style.colors[7] == 0xff4437
+        app.look.mode = 2
+        update_style(mut app)
+        assert app.style.colors[7] == 0x01fe4d && app.style.values[6] == 3
+        let imported = std.json.decode<Style>(std.json.encode(app.style))?
+        assert valid_style(imported) && imported.colors[7] == app.style.colors[7]
+    }
+}
+
+test "invalid colors and unsafe theme geometry are rejected" {
+    assert hex_code(0x00f5ac) == "#00F5AC"
+    assert hex_value("00F5ac") == .Some(0x00f5ac)
+    assert hex_value("zzz000").is_none() && hex_value("fff").is_none()
+    let style = preset(0)
+    style.values[5] = 0
+    assert !valid_style(style)
+    style.values[5] = 3
+    style.colors[0] = 0xffffffff
+    assert !valid_style(style)
+    style.colors.clear()
+    assert !valid_style(style)
+}

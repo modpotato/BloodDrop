@@ -1,0 +1,296 @@
+namespace blooddrop
+
+// These requests use public display data only. They never establish a web
+// identity, release deferred account data or start the playback resolver.
+priv const PROFILE_PAGE: u64 = 0
+priv const PUBLIC_LIKES: u64 = 1
+priv const UPLOADS: u64 = 2
+priv const SONG_PAGE: u64 = 3
+priv const WAVEFORM: u64 = 4
+priv const COMMENTS: u64 = 5
+priv const RELATED: u64 = 6
+
+priv struct Comment {
+    name: str, avatar: str, body: str, age: str, at: Option<u64>
+    id: u64 = 0
+    handle: str = ""
+    owner: u64 = 0
+    likes: u64 = 0
+    artist_liked: bool = false
+    liked: bool = false
+    reactions: bool = false
+}
+
+priv struct TrackPage {
+    id: u64 = 0
+    description: str = ""
+    genre: str = ""
+    age: str = ""
+    artist: str = ""
+    artist_id: u64 = 0
+    commentable: bool = true
+    repostable: bool = true
+    portrait: str = ""
+    art: str = ""
+    followers: u64 = 0
+    uploads: u64 = 0
+    details: bool = false
+    discussion: bool = false
+    confirm_remove: u64 = 0
+    reaction_failed: bool = false
+    need_reactions: bool = false
+    comments: Vec<Comment> = []
+    listeners: Vec<Listing> = Vec.filled(2, Listing {})
+    next: str = ""
+    related: Vec<u64> = []
+    peaks: Vec<u8> = []
+    expanded: bool = false
+    oldest: bool = false
+    requested_oldest: bool = false
+    append: bool = false
+    copied: bool = false
+}
+
+priv fn read_public(mut app: App, slot: u64, url: str) needs { Desktop } {
+    app.jobs[slot] = Desktop.catalog_start(slot.to_i32(), std.sys.utf8_to_utf16_nul(url))
+}
+
+priv fn bootstrap(mut app: App) needs { Desktop } {
+    if app.offline || app.web_user == 0 || !app.home.likes.is_empty() { return }
+    let handle = app.home.handle.clone()
+    if !public_link("https://soundcloud.com/$handle/profile") { return }
+    app.jobs[PUBLIC_LIKES] = 0
+    app.jobs[UPLOADS] = 0
+    read_public(mut app, PROFILE_PAGE, "https://soundcloud.com/$handle")
+}
+
+priv fn time_ago(iso: str) -> str needs { Desktop } {
+    let days = Desktop.days_ago(std.sys.utf8_to_utf16_nul(iso))
+    if days < 0 { return "" }
+    if days == 0 { return "Today" }
+    if days == 1 { return "Yesterday" }
+    if days < 30 { return "$days days ago" }
+    if days < 60 { return "1 month ago" }
+    if days < 365 { return "${days / 30} months ago" }
+    if days < 730 { return "1 year ago" }
+    "${days / 365} years ago"
+}
+
+priv fn catalog_page(mut app: App, data: [u8], track: Option<u64>) needs { Desktop } {
+    let json = hydration(data)
+    let client = catalog_client(json) ?? ""
+    if !client.is_empty() { app.client = client.clone() }
+    let rows = std.json.Cursor.new(json)
+    while true {
+        let .Some(entry) = rows.next_elem() ?? .None else { break }
+        let tag = entry.str_or("hydratable", "") ?? ""
+        let .Ok(obj) = try entry.field("data") else { continue }
+        let id = obj.u64_or("id", 0) ?? 0
+        if id == 0 { continue }
+        if track is .Some(n) {
+            if tag == "sound" && id == app.songs[n].id { song_data(mut app, n, obj, client); return }
+        } else if tag == "user" && id == app.web_user {
+            profile_data(mut app, obj, client)
+            return
+        }
+    }
+}
+
+priv fn catalog_client(data: [u8]) -> str fails { std.json.Bad } {
+    let rows = std.json.Cursor.new(data)
+    while true {
+        let .Some(entry) = rows.next_elem()? else { break }
+        if (entry.str_or("hydratable", "") ?? "") != "apiClient" { continue }
+        let value = entry.field("data")?.str_or("id", "")?
+        if value.len() > 128 { break }
+        let encoded = ""
+        std.url.encode_component(mut encoded, value)
+        return move encoded
+    }
+    ""
+}
+
+priv fn profile_data(mut app: App, user: std.json.Cursor, client: str) needs { Desktop } {
+    if (user.str_or("permalink", "") ?? "") != app.home.handle { return }
+    let image = artwork(user)
+    if !image.is_empty() { app.home.avatar = move image }
+    if client.is_empty() { return }
+    let base = "https://api-v2.soundcloud.com/users/${app.web_user}"
+    if app.home.likes.is_empty() {
+        read_public(mut app, PUBLIC_LIKES, "$base/likes?limit=50&client_id=$client")
+    }
+    if (user.u64_or("track_count", 0) ?? 0) > 0 {
+        read_public(mut app, UPLOADS, "$base/tracks?limit=30&client_id=$client")
+    }
+}
+
+priv fn wave_link(url: str) -> bool {
+    let prefix = "https://wave.sndcdn.com/"
+    if !url.starts_with(prefix) || !url.ends_with(".json") || url.len() <= prefix.len() + 5 || url.len() > 240 { return false }
+    for c in url[prefix.len()..url.len() - 5].chars() {
+        if !(c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 45 || c == 95) { return false }
+    }
+    true
+}
+
+priv fn samples(data: [u8]) -> Vec<u8> fails { std.json.Bad } {
+    let list = std.json.Cursor.new(data).field("samples")?
+    let levels: Vec<u8> = []
+    let peak: u64 = 1
+    while levels.len() < 8192 {
+        let .Some(item) = list.next_elem()? else { break }
+        let value = std.num.min(255, item.as_u64()?)
+        peak = std.num.max(peak, value)
+        levels.push(value.to_u8())
+    }
+    for i in 0..levels.len() { levels[i] = (levels[i].to_u64() * 255 / peak).to_u8() }
+    move levels
+}
+
+priv fn discussion(data: [u8], id: u64, length: u64) -> Vec<Comment> needs { Desktop } fails { std.json.Bad } {
+    let root = std.json.Cursor.new(data)
+    let list = root.field("collection") ?? root
+    let comments: Vec<Comment> = []
+    while comments.len() < 50 {
+        let .Some(entry) = list.next_elem()? else { break }
+        if (entry.u64_or("track_id", id) ?? 0) != id { continue }
+        let .Ok(user) = try entry.field("user") else { continue }
+        let body = (entry.str_or("body", "") ?? "").trim()
+        if body.is_empty() { continue }
+        let name = (user.str_or("username", "") ?? "").replace("⠀", "").replace("​", "").trim()
+        if name.is_empty() { let handle = user.str_or("permalink", "listener") ?? "listener"; name = "@$handle" }
+        let pos = entry.u64_or("timestamp", std.u64.MAX) ?? std.u64.MAX
+        comments.push(Comment { name: move name, avatar: artwork(user), body: move body,
+            handle: user.str_or("permalink", "") ?? "", owner: resource_id(user, "users"),
+            id: resource_id(entry, "comments"), likes: entry.u64_or("likes_count", 0) ?? 0,
+            artist_liked: entry.bool_or("creator_liked", false) ?? false,
+            age: time_ago(entry.str_or("created_at", "") ?? ""), at: if pos <= length { .Some(pos) } else { .None } })
+    }
+    move comments
+}
+
+priv fn song_data(mut app: App, n: u64, obj: std.json.Cursor, client: str) needs { Desktop } {
+    let id = app.songs[n].id
+    let .Some(t) = remote_track(obj, false) ?? .None else { return }
+    if t.id != id { return }
+    let .Ok(user) = try obj.field("user") else { return }
+    app.detail.details = true
+    app.detail.description = (obj.str_or("description", "") ?? "").trim()
+    app.detail.genre = obj.str_or("genre", "") ?? ""
+    app.detail.age = time_ago(obj.str_or("created_at", "") ?? "")
+    app.detail.artist = user.str_or("permalink", "") ?? ""
+    app.detail.artist_id = resource_id(user, "users")
+    app.detail.commentable = obj.bool_or("commentable", true) ?? true
+    app.detail.repostable = app.web_user == 0 || app.web_user != app.detail.artist_id
+    app.detail.portrait = artwork(user)
+    app.detail.art = t.cover.replace("-t200x200.", "-t500x500.")
+    app.detail.followers = user.u64_or("followers_count", 0) ?? 0
+    app.detail.uploads = user.u64_or("track_count", 0) ?? 0
+    app.songs[n].artist = t.artist.clone()
+    app.songs[n].stats = t.stats
+    app.songs[n].uploader = t.uploader
+    app.songs[n].portrait = t.portrait.clone()
+    app.songs[n].created = t.created.clone()
+    app.songs[n].genre = t.genre.clone()
+    app.songs[n].wave_url = t.wave_url.clone()
+    let _ = add_person(mut app, user, false)
+    if !t.cover.is_empty() && (app.songs[n].cover.is_empty() || app.songs[n].cover.starts_with("https://")) {
+        app.songs[n].cover = t.cover.clone()
+    }
+    let wave = obj.str_or("waveform_url", "") ?? ""
+    if !app.songs[n].waveform.is_empty() { app.detail.peaks = app.songs[n].waveform.clone() }
+    else if wave_link(wave) { read_public(mut app, WAVEFORM, wave) }
+    let token = if client.is_empty() { app.client.clone() } else { client.clone() }
+    if token.is_empty() { return }
+    let base = "https://api-v2.soundcloud.com/tracks/$id"
+    request_discussion(mut app, false, false, token)
+    read_public(mut app, RELATED, "$base/related?limit=12&client_id=$token")
+}
+
+priv fn merge_related(mut app: App, move tracks: Vec<Track>) {
+    for t in move tracks {
+        if t.id == app.detail.id { continue }
+        let n = index_of(app, t.id) ?? app.songs.len()
+        if n == app.songs.len() {
+            t.transient = true
+            app.songs.push(move t)
+        }
+        if !app.detail.related.contains(n) { app.detail.related.push(n) }
+    }
+}
+
+priv fn catalog_tick(mut app: App) -> bool needs { Desktop, AudioHost, std.sys.Fs } {
+    let changed = false
+    if app.offline {
+        if app.detail.id != 0 { app.detail = TrackPage {} }
+        for i in 0..app.jobs.len() { app.jobs[i] = 0 }
+        return false
+    }
+    let n = match app.page { .Detail(index) => index, .Audience(index, _) => index, _ => std.u64.MAX }
+    if n < app.songs.len() && app.songs[n].id != app.detail.id {
+        app.detail = TrackPage { id: app.songs[n].id }
+        change_draft(mut app.social, app.detail.id)
+        app.jobs[AUDIENCE] = 0
+        for i in SONG_PAGE..(RELATED + 1) { app.jobs[i] = 0 }
+        if private_song(app, n) {
+            open_private_upload(mut app, n)
+        } else if can_stream(app.songs[n]) {
+            let url = app.songs[n].url.clone()
+            read_public(mut app, SONG_PAGE, url)
+        }
+        changed = true
+    }
+    for slot in 0..app.jobs.len() {
+        let ticket = app.jobs[slot]
+        if ticket == 0 { continue }
+        let empty: Vec<u8> = []
+        let size = Desktop.catalog_read(slot.to_i32(), ticket, mut empty)
+        if size == 0 { continue }
+        app.jobs[slot] = 0
+        changed = true
+        if size < 0 {
+            if slot == COMMENTS && app.page is .Detail(_) && app.detail.discussion { app.error = "Couldn’t refresh comments. Try again." }
+            if slot >= ARTIST_META { browse_result(mut app, slot, []) }
+            continue
+        }
+        let buf: Vec<u8> = Vec.filled(size.to_u64(), 0)
+        if Desktop.catalog_read(slot.to_i32(), ticket, mut buf) != size { continue }
+        if slot >= ARTIST_META {
+            browse_result(mut app, slot, buf)
+            if slot == LIKE_METADATA && !app.sync.lookup.failed { seed_queue(mut app) }
+            continue
+        }
+        if slot == PROFILE_PAGE { catalog_page(mut app, buf, .None); continue }
+        if slot == PUBLIC_LIKES || slot == UPLOADS {
+            if app.web_user == 0 || (slot == PUBLIC_LIKES && (!app.home.likes.is_empty() || app.sync.loaded[22])) { continue }
+            let kind: i32 = if slot == PUBLIC_LIKES { 2 } else { 15 }
+            let tracks = web_tracks(buf, kind) ?? []
+            if tracks.is_empty() { continue }
+            merge_web_tracks(mut app, move tracks, kind)
+            seed_queue(mut app)
+            cache_web_library(app) catch { std.sys.IoError { .. } => { app.error = "Could not cache your public tracks." } }
+            continue
+        }
+        let .Some(track) = index_of(app, app.detail.id) else { continue }
+        if slot == SONG_PAGE { catalog_page(mut app, buf, .Some(track)) }
+        if slot == WAVEFORM {
+            app.detail.peaks = samples(buf) ?? []
+            app.songs[track].waveform = app.detail.peaks.clone()
+        }
+        if slot == COMMENTS && !discussion_page(mut app, buf, app.songs[track].duration) {
+            app.error = "Couldn’t read the comment list. Try again."
+        }
+        if slot == RELATED { merge_related(mut app, web_tracks(buf, 0) ?? []) }
+    }
+    load_browse(mut app)
+    if app.browse.play_set is .Some(shuffle) {
+        if app.page is .Discover(k) {
+            if !set_loading(app, k) {
+                app.browse.play_set = .None
+                play_collection(mut app, .Discover(k), shuffle)
+                changed = true
+            }
+        } else { app.browse.play_set = .None }
+    }
+    changed
+}

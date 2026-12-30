@@ -1,0 +1,144 @@
+namespace blooddrop
+
+priv fn preferences(mut c: Canvas, app: App, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let pages: Vec<Page> = [.Settings, .Accounts, .Appearance, .Keys]
+    let names = ["Playback", "Accounts", "Appearance", "Shortcuts"]
+    text(x, y + 1, w, 43, 27, 2, WHITE, "Settings")
+    let left = x
+    Desktop.box(x, y + 91, w, 1, 0, EDGE)
+    for i in 0..pages.len() {
+        let size = std.num.min((w - 36) / 4, width_of(names[i], 14, 1) + 14)
+        tab_button(mut c, left, y + 53, size, names[i], app.page == pages[i], .Go(pages[i]))
+        left += size + 12
+    }
+    let split = w >= 954 && app.page != .Keys
+    let gap = 36
+    let right_width = if split { std.num.clamp(w / 3, 300, 438) } else { 0 }
+    let width = if split { w - right_width - gap } else { w }
+    let top = y + 120
+    let height = match app.page {
+        .Accounts => accounts_page(mut c, app, x, top, width),
+        .Appearance => appearance_page(mut c, app, x, top, width),
+        .Keys => shortcut_page(x, top, width),
+        _ => playback_settings(mut c, app, x, top, width)
+    }
+    if split {
+        let rx = x + w - right_width
+        let ry = std.num.max(49, top)
+        if app.page == .Accounts { account_summary(mut c, app, rx, ry, right_width) }
+        else { preview_player(mut c, app, rx, ry, right_width) }
+        return 120 + std.num.max(height, 395)
+    }
+    height + 120
+}
+
+priv fn preview_player(mut c: Canvas, app: App, x: i32, y: i32, w: i32) needs { Desktop } {
+    let n = current(app)
+    let t = app.songs[n]
+    let d = std.num.min(218, w - 84)
+    let h = d + 150
+    let mid = x + w / 2
+    Desktop.box(x, y, w, h, 15, BORDER)
+    Desktop.shade(x + 1, y + 1, w - 2, h - 2, 14, PANEL, CARD_RIGHT)
+    Desktop.glyph(x + 22, y + 21, 16, I_HEADPHONES, RED)
+    text(x + 40, y + 5, w - 55, 32, 12, 1, SOFT, if app.standby { "Player preview" } else { "Now playing" })
+    let hot = hit(mut c, mid - d / 2, y + 44, d, d + 48, if app.standby { if app.offline { .Go(.Files) } else { .Search } } else { .Go(.Detail(n)) })
+    cover(t, mid - d / 2, y + 44, d, app.style.values[1])
+    center(x + 12, y + d + 51, w - 24, 23, 16, 2, if hot { RED } else { WHITE }, t.title)
+    center(x + 12, y + d + 74, w - 24, 20, 13, 0, MUTED, t.artist)
+    let cy = y + h - 29
+    if app.standby {
+        fill_button(mut c, mid - 82, cy - 17, 164, if app.offline { I_FOLDER_OPEN } else { I_SEARCH },
+            if app.offline { "Local files" } else { "Find music" }, if app.offline { .Go(.Files) } else { .Search })
+        return
+    }
+    icon(mut c, mid - 108, cy, I_SHUFFLE, 16, if app.original.is_empty() { MUTED } else { RED }, .Shuffle)
+    icon(mut c, mid - 54, cy, I_SKIP_BACK, 19, SOFT, .Prev)
+    let over = hit(mut c, mid - 19, cy - 19, 38, 38, .Play)
+    Desktop.box(mid - 18, cy - 18, 36, 36, 18, if over { BUTTON_HOT } else { BUTTON })
+    play_shape(mid, cy, 15, app.playing, ON_BUTTON)
+    icon(mut c, mid + 54, cy, I_SKIP_FORWARD, 19, SOFT, .Next)
+    icon(mut c, mid + 108, cy, if app.prefs.repeat == 2 { I_REPEAT_1 } else { I_REPEAT }, 16, if app.prefs.repeat == 0 { MUTED } else { RED }, .Repeat)
+}
+
+priv fn preference_row(mut c: Canvas, x: i32, y: i32, w: i32, title: str, hint: str, glyph: i32, on: bool, action: Action) needs { Desktop } {
+    let hot = hit(mut c, x, y, w, 71, action)
+    if hot { Desktop.box(x, y, w, 71, 8, HOVER) }
+    Desktop.glyph(x + 22, y + 35, 20, glyph, if on { RED } else { SOFT })
+    text(x + 48, y + 12, w - 125, 23, 15, 1, WHITE, title)
+    text(x + 48, y + 36, w - 125, 22, 13, 0, MUTED, hint)
+    Desktop.box(x + w - 54, y + 24, 42, 22, 11, if on { RED } else { TRACK_BASE })
+    Desktop.box(x + w - (if on { 32 } else { 51 }), y + 27, 16, 16, 8, WHITE)
+}
+
+priv fn playback_settings(mut c: Canvas, app: App, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    title_line(mut c, x, y, w, "Player", I_HEADPHONES, .None)
+    preference_row(mut c, x, y + 40, w, "Waveform timeline", "Show the track’s waveform in the player when available.", I_WAVEFORM, app.wave, .Wave)
+    preference_row(mut c, x, y + 112, w, "Frosted player", "Soften the artwork and colors behind the controls.", I_DROPLET, app.glass, .Glass)
+    preference_row(mut c, x, y + 184, w, "Offline mode", "Play local music without streaming.", I_CLOUD_OFF, app.offline, .Offline)
+    title_line(mut c, x, y + 281, w, "Music on this device", I_FOLDER_OPEN, .Go(.Files))
+    let files = app.prefs.files.len()
+    text(x, y + 331, w - 151, 23, 15, 1, WHITE, if files == 1 { "1 local track" } else { "$files local tracks" })
+    text(x, y + 354, w - 151, 21, 13, 0, MUTED, "Local files stay in this profile.")
+    muted_button(mut c, x + w - 131, y + 335, 131, I_PLUS, "Add music", .System(4))
+    title_line(mut c, x, y + 404, w, "SoundCloud", I_CLOUD, .Go(.Accounts))
+    let info = if app.web_user == 0 { "Connect your account to sync likes and comments." }
+               else if app.reconnect { "Reconnect to sync your library and feed." }
+               else { "Likes, comments and reposts sync with SoundCloud." }
+    text(x, y + 454, w - 160, 26, 15, 1, WHITE, if app.web_user == 0 { "Local library" } else { "@${app.home.handle}" })
+    text(x, y + 478, w - 160, 23, 13, 0, MUTED, info)
+    if app.web_user == 0 { fill_button(mut c, x + w - 124, y + 460, 124, I_USER, "Sign in", .Go(.Accounts)) }
+    else { muted_button(mut c, x + w - 145, y + 460, 145, I_USERS, "Accounts", .Go(.Accounts)) }
+    519
+}
+
+priv fn keycap(x: i32, y: i32, value: str) -> i32 needs { Desktop } {
+    let w = std.num.max(29, width_of(value, 12, 1) + 16)
+    Desktop.box(x - w, y, w, 26, 6, BORDER)
+    Desktop.box(x - w + 1, y + 1, w - 2, 23, 5, SURFACE)
+    center(x - w, y, w, 24, 12, 1, WHITE, value)
+    x - w - 6
+}
+
+priv fn shortcut_page(x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let names = ["Play or pause", "Seek five seconds", "Previous or next track", "Change volume", "Open the queue", "Add local music",
+                 "Search SoundCloud", "Filter this collection", "Open likes", "Listening history", "Appearance", "Keyboard shortcuts", "Close or go back"]
+    let keys = ["Space", "←  →", "←  →", "↑  ↓", "Q", "O", "K", "F", "L", "H", ",", "/", "Esc"]
+    let wide = w > 810
+    let width = if wide { (w - 44) / 2 } else { w }
+    for i in 0..names.len() {
+        let right_group = i >= 6
+        let top = y + if !wide && right_group { 380 } else { 0 }
+        let left = if wide && right_group { x + width + 44 } else { x }
+        if i == 0 || i == 6 {
+            Desktop.glyph(left + 11, top + 17, 18, if right_group { I_COMPASS } else { I_HEADPHONES }, RED)
+            text(left + 32, top, width - 38, 34, 18, 1, WHITE, if right_group { "Navigation" } else { "Playback" })
+        }
+        let row_y = top + 50 + (if right_group { i - 6 } else { i }).to_i32() * 50
+        Desktop.box(left, row_y, width, 1, 0, EDGE)
+        let last = keycap(left + width - 5, row_y + 12, keys[i])
+        let end = if i == 2 || (i >= 4 && i < 12) { keycap(last, row_y + 12, "Ctrl") } else { last }
+        text(left + 5, row_y, end - left - 13, 50, 14, 0, SOFT, names[i])
+    }
+    if wide { 404 } else { 784 }
+}
+
+priv fn local_profile(mut c: Canvas, app: App, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    wash(x, y + 5, w, 178, 14, app.songs[current(app)].cover)
+    Desktop.box(x + 26, y + 36, 112, 112, 56, SURFACE)
+    Desktop.glyph(x + 82, y + 92, 49, I_HEADPHONES, RED)
+    text(x + 166, y + 32, w - 182, 38, 27, 2, WHITE, "Local library")
+    text(x + 166, y + 70, w - 184, 24, 14, 0, SOFT, "Listening on this device")
+    fill_button(mut c, x + 166, y + 109, 192, I_CLOUD, "Connect SoundCloud", .Go(.Accounts))
+    muted_button(mut c, x + 369, y + 109, 128, I_SETTINGS, "Settings", .Go(.Settings))
+    totals(mut c, app, x, y + 207, w)
+    let top = y + 294
+    for k in [1u64, 9u64] {
+        let used = shelf(mut c, app, k, x, top, w)
+        top += used
+    }
+    if top == y + 294 {
+        top += content_message(mut c, x, top, w, I_FOLDER_OPEN, "Add music to your library", "Your local files will appear here.", "Add files", .System(4))
+    }
+    top - y
+}

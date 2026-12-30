@@ -1,0 +1,310 @@
+namespace blooddrop
+
+priv fn queue_panel(mut c: Canvas, app: App) needs { Desktop } {
+    let x = c.w - c.rail
+    let w = c.rail
+    Desktop.box(x, 70, w, c.bottom - 70, 0, PANEL)
+    Desktop.box(x, 70, 1, c.bottom - 70, 0, EDGE)
+    text(x + 22, 85, 134, 32, 21, 2, WHITE, "Queue")
+    icon(mut c, c.w - 32, 101, I_X, 18, MUTED, .ShowQueue)
+    if app.standby {
+        center(x + 6, 171, w - 10, 35, 17, 1, WHITE, "Your queue is empty")
+        Desktop.glyph(x + w / 2, 145, 26, I_LIST_MUSIC, RED)
+        fill_button(mut c, x + w / 2 - 72, 229, 144, if app.offline { I_FOLDER_OPEN } else { I_SEARCH },
+            if app.offline { "Local files" } else { "Find music" }, if app.offline { .Go(.Files) } else { .Search })
+        return
+    }
+    text(x + 22, 131, 160, 22, 12, 1, MUTED, "Now playing")
+    let n = current(app)
+    let over = hit(mut c, x + 13, 162, w - 26, 65, .Go(.Detail(n)))
+    Desktop.box(x + 13, 162, w - 26, 65, 9, if over { HOVER } else { CARD_LEFT })
+    cover(app.songs[n], x + 23, 172, 45, 6)
+    text(x + 81, 172, w - 128, 23, 14, 1, RED, app.songs[n].title)
+    text(x + 81, 195, w - 128, 21, 13, 0, SOFT, app.songs[n].artist)
+    Desktop.glyph(c.w - 36, 195, 18, if app.playing { I_AUDIO_LINES } else { I_HEADPHONES }, RED)
+    text(x + 22, 246, 116, 24, 14, 1, WHITE, "Up next")
+    let start = app.prefs.cursor + 1
+    let count = app.prefs.queue.len() - start
+    right(c.w - 123, 246, 100, 24, 12, MUTED, if count == 1 { "1 track" } else { "$count tracks" })
+    let height = c.bottom - 288
+    c.max_queue = std.num.max(0, count.to_i32() * 61 - height)
+    c.clip_top = 280
+    c.clip_end = c.bottom - 4
+    Desktop.clip(x, 280, w, height + 4)
+    if count == 0 {
+        text(x + 22, 288, w - 44, 25, 14, 0, MUTED, "No more tracks in the queue.")
+        primary(mut c, x + 22, 329, 168, "Play from start", I_REPEAT, .Jump(0))
+    }
+    for i in start..app.prefs.queue.len() {
+        let y = 280 + (i - start).to_i32() * 61 - app.qscroll
+        if y < 218 { continue }
+        if y >= c.bottom { break }
+        let item = index_of(app, app.prefs.queue[i]) ?? 0
+        let hover = hit(mut c, x + 12, y, w - 24, 58, .Jump(i))
+        if hover { Desktop.box(x + 12, y, w - 24, 58, 7, HOVER) }
+        queue_grip(mut c, i, x + 9, y, w - 18, 61, x + 22)
+        cover(app.songs[item], x + 38, y + 8, 42, 6)
+        let width = w - 144
+        text(x + 91, y + 8, width, 22, 14, 1, WHITE, app.songs[item].title)
+        text(x + 91, y + 30, width, 20, 13, 0, MUTED, app.songs[item].artist)
+        if hover && c.mx > x + 34 && !(c.pressed.action is .QueueDrag(_)) {
+            Desktop.shade(x + 38, y + 8, 42, 42, 6, 0x88000000, 0x88000000)
+            play_shape(x + 59, y + 29, 14, false, WHITE)
+            icon(mut c, c.w - 32, y + 29, I_X, 16, SOFT, .QueueRemove(i))
+        } else if app.songs[item].duration != 0 {
+            right(c.w - 53, y, 36, 58, 12, MUTED, time_label(app.songs[item].duration))
+        }
+    }
+    if c.max_queue > 0 {
+        let thumb = height * height / (height + c.max_queue)
+        Desktop.box(c.w - 5, 280 + app.qscroll * (height - thumb) / c.max_queue, 3, thumb, 1, BORDER)
+    }
+    Desktop.clip(0, 0, 0, 0)
+    c.clip_top = 0
+    c.clip_end = c.h
+}
+
+priv fn fraction(r: Hit, x: i32, full: u64) -> u64 {
+    if r.w <= 0 { return 0 }
+    std.num.clamp(x - r.x, 0, r.w).to_u64() * full / r.w.to_u64()
+}
+
+priv fn progress(mut c: Canvas, app: App, t: Track, x: i32, y: i32, w: i32) needs { Desktop } {
+    let active = hit(mut c, x, y - 16, w, 32, .Seek)
+    let length = std.num.max(1, app.length)
+    let pos = std.num.min(length, app.prefs.position)
+    let split = (pos * w.to_u64() / length).to_i32()
+    right(x - 62, y - 13, 49, 26, 12, SOFT, time_label(app.prefs.position))
+    text(x + w + 13, y - 13, 55, 26, 12, 0, SOFT, time_label(app.length))
+    let remote = !app.offline && (can_stream(t) || t.private_upload)
+    let levels = if remote { t.waveform } else { t.peaks }
+    if app.wave && remote && !t.private_upload && levels.is_empty() && !t.wave_failed && t.id != app.detail.id { c.waves.push(current(app)) }
+    if !app.wave || levels.is_empty() {
+        Desktop.box(x, y - 2, w, 5, 2, TRACK_BASE)
+        Desktop.box(x, y - 2, split, 5, 2, if active { RED } else { PROGRESS })
+    } else {
+        let i: i32 = 0
+        while i < w {
+            let level = levels[i.to_u64() * levels.len() / w.to_u64()].to_i32()
+            let h = 3 + level * 21 / 255
+            let color = if i < split { RED } else if active && x + i < c.mx { WHITE } else { WAVE_OFF }
+            Desktop.box(x + i, y - h / 2, 2, h, 1, color)
+            i += 4
+        }
+    }
+    if active { Desktop.box(x + split - 4, y - 4, 9, 9, 5, RED) }
+}
+
+priv fn skip_button(mut c: Canvas, x: i32, y: i32, dir: i32) needs { Desktop } {
+    let over = hit(mut c, x - 20, y - 20, 40, 40, if dir > 0 { .Next } else { .Prev })
+    let ink = if over { WHITE } else { PLAY_ICON }
+    Desktop.tri(x, y, 16, dir, ink)
+    Desktop.box(x + 9 * dir - 1, y - 9, 3, 18, 1, ink)
+}
+
+priv fn transport(mut c: Canvas, app: App, progress_only: bool) -> bool needs { Desktop } {
+    let w = c.w
+    let y = c.bottom
+    let mid = w / 2
+    let n = current(app)
+    let h = c.h - y - 14
+    let cy = y + h / 2
+    let edge = if w < 1200 { 11 } else { 17 }
+    let bar = std.num.max(90, std.num.min(w * app.style.values[17] / 100, w - 730))
+    let size = if app.style.values[15] == 0 { 0 } else { h - 33 }
+    let tx = edge + size + 33
+    let meta_w = std.num.min(184, mid - bar / 2 - tx - 136)
+    let _ = hit(mut c, edge, y, w - edge * 2, h, .None)
+    let radius = app.style.values[2]
+    if Desktop.player_begin(y, if app.glass { 1 } else { 0 }, if progress_only { 1 } else { 0 }) == 0 {
+        if progress_only { return false }
+        for i in 0..app.style.values[16].to_u64() {
+            let off = i.to_i32() * 3
+            Desktop.shade(edge - off, y - off, w - edge * 2 + off * 2, h + off * 2, radius + off, 0x12000000, 0x12000000)
+        }
+        if app.glass { Desktop.glass(edge, y, w - edge * 2, h, radius) }
+        else { Desktop.box(edge, y, w - edge * 2, h, radius, BAR) }
+        Desktop.player_save()
+    }
+    let buttons = tx + meta_w + 22
+    if app.standby {
+        let action = if app.offline { Action.Go(.Files) } else { Action.Search }
+        let hot = hit(mut c, edge + 17, cy - 33, size + meta_w + 52, 66, action)
+        if size > 0 {
+            Desktop.box(edge + 17, cy - size / 2, size, size, 9, if hot { HOVER } else { SURFACE })
+            Desktop.glyph(edge + 17 + size / 2, cy, 24, I_WAVEFORM, RED)
+        }
+        text(tx, cy - 24, meta_w + 43, 24, 15, 1, if hot { RED } else { WHITE }, "Choose a track")
+        text(tx, cy + 2, meta_w + 43, 21, 13, 0, MUTED, if app.offline { "Local files" } else { "Search SoundCloud" })
+    } else {
+        let title_w = if can_like(app, n) { meta_w } else { meta_w + 35 }
+        let _ = hit(mut c, edge + 17, cy - 33, size + title_w + 19, 66, .Go(.Detail(n)))
+        if size > 0 { cover(app.songs[n], edge + 17, cy - size / 2, size, 9) }
+        text(tx, cy - 25, title_w, 24, 16, 1, WHITE, app.songs[n].title)
+        let artist = can_stream(app.songs[n]) && !app.buffering && hit(mut c, tx, cy + 2, title_w, 24, .Artist(n))
+        text(tx, cy + 3, title_w, 21, 13, 0, if artist { RED } else { SOFT }, if app.buffering { "Connecting…" } else { app.songs[n].artist.clone() })
+        heart(mut c, buttons, cy, app, n)
+    }
+    icon(mut c, buttons + 35, cy, I_LIST_MUSIC, 20, if (app.show_queue && c.rail > 0) || app.page == .Queue { RED } else { WHITE }, .ShowQueue)
+    let control_y = y + h / 2 - 13
+    let unit = std.num.clamp(w / 21, 54, 92)
+    let d = if h >= 98 { 54 } else { 46 }
+    if app.standby {
+        let hot = hit(mut c, mid - 28, control_y - 28, 56, 56, if app.offline { .Go(.Files) } else { .Search })
+        Desktop.ring(mid, control_y, d, 3, if hot { WHITE } else { PLAY_RING })
+        Desktop.glyph(mid, control_y, 20, if app.offline { I_FOLDER_OPEN } else { I_SEARCH }, if hot { WHITE } else { PLAY_ICON })
+        Desktop.glyph(mid - unit * 2, control_y, 18, I_SHUFFLE, BORDER)
+        Desktop.glyph(mid - unit, control_y, 20, I_SKIP_BACK, BORDER)
+        Desktop.glyph(mid + unit, control_y, 20, I_SKIP_FORWARD, BORDER)
+        Desktop.glyph(mid + unit * 2, control_y, 18, I_REPEAT, BORDER)
+        Desktop.box(mid - bar / 2, y + h - 21, bar, 5, 2, TRACK_BASE)
+    } else {
+        icon(mut c, mid - unit * 2, control_y, I_SHUFFLE, 18, if app.original.is_empty() { SOFT } else { RED }, .Shuffle)
+        skip_button(mut c, mid - unit, control_y, -1)
+        let hot = hit(mut c, mid - d / 2, control_y - d / 2, d, d, .Play)
+        Desktop.ring(mid, control_y, d, 3, if hot { WHITE } else { PLAY_RING })
+        play_shape(mid, control_y, 20, app.playing, if hot { WHITE } else { PLAY_ICON })
+        skip_button(mut c, mid + unit, control_y, 1)
+        let rep = app.prefs.repeat
+        icon(mut c, mid + unit * 2, control_y, if rep == 2 { I_REPEAT_1 } else { I_REPEAT }, 18, if rep == 0 { SOFT } else { RED }, .Repeat)
+        progress(mut c, app, app.songs[n], mid - bar / 2, y + h - 19, bar)
+    }
+    let v = if app.muted { 0 } else { app.prefs.volume.to_i32() }
+    icon(mut c, w - edge - 202, cy, I_SETTINGS, 18, SOFT, .Go(.Settings))
+    icon(mut c, w - edge - 151, cy, if v == 0 { I_VOLUME_X } else if v <= 45 { I_VOLUME_1 } else { I_VOLUME_2 }, 22, WHITE, .Mute)
+    let hot_vol = hit(mut c, w - edge - 124, cy - 13, 100, 26, .Volume)
+    Desktop.box(w - edge - 124, cy - 2, 100, 4, 2, TRACK_BASE)
+    Desktop.box(w - edge - 124, cy - 2, v, 4, 2, if hot_vol { RED } else { LEVEL })
+    Desktop.box(w - edge - 129 + v, cy - 5, 10, 10, 5, WHITE)
+    true
+}
+
+priv fn redraw_composer(c: Canvas, app: App) -> bool needs { Desktop } {
+    let area = c.composer
+    let .WriteComment(n) = area.action else { return false }
+    if !app.social.editor || app.page != .Detail(n) || c.bottom <= 0 || app.menu != 0 { return false }
+    if area.y < 32 || area.y + area.h > c.bottom { return false }
+    let layer = Canvas { mx: c.mx, my: c.my, clip_end: c.h }
+    Desktop.clip(area.x, area.y, area.w, area.h)
+    composer(mut layer, app, n, area.x, area.y, area.w)
+    Desktop.clip(0, 0, 0, 0)
+    Desktop.banner_end(area.x, area.y, area.w, area.h)
+    true
+}
+
+priv fn redraw_player(c: Canvas, app: App, previous: u64) -> bool needs { Desktop } {
+    if app.menu != 0 || !app.error.is_empty() || c.bottom <= 0 { return false }
+    let layer = Canvas { w: c.w, h: c.h, side: c.side, bottom: c.bottom, rail: c.rail, mx: c.mx, my: c.my, clip_end: c.h }
+    if app.page is .Detail(n) { update_banner(mut layer, app, n, previous, false) }
+    if c.active_wave.action is .Scrub(n) {
+        let bar = c.active_wave
+        let top = std.num.max(32, bar.y - 35)
+        let bottom = std.num.min(c.bottom, bar.y + 20)
+        let length = std.num.max(1, app.length)
+        if bottom > top && previous * bar.w.to_u64() / length != app.prefs.position * bar.w.to_u64() / length {
+            Desktop.clip(bar.x, top, bar.w, bottom - top)
+            small_wave(mut layer, app, n, bar.x, bar.y, bar.w)
+            Desktop.clip(0, 0, 0, 0)
+            Desktop.banner_end(bar.x, top, bar.w, bottom - top)
+        }
+    }
+    if !transport(mut layer, app, true) { return false }
+    Desktop.player_end()
+    true
+}
+
+priv fn draw(mut c: Canvas, app: App) needs { Desktop } {
+    c.hits.clear()
+    c.list_rows.clear()
+    c.waves.clear()
+    Desktop.artwork_offline(if app.offline { 1 } else { 0 })
+    c.composer = Hit {}
+    c.active_wave = Hit {}
+    c.side = if c.w >= 1200 || app.look.mode == 2 { app.style.values[9] } else { 178 }
+    c.rail = if c.w >= 1100 && app.style.values[10] != 0 { std.num.clamp(c.w * 19 / 100, 261, 315) } else { 0 }
+    if !(app.page is .Home | .Feed | .Library | .History | .Likes) && !app.show_queue { c.rail = 0 }
+    c.bottom = c.h - 14 - (if c.h >= 840 || app.look.mode == 2 { app.style.values[3] } else { 88 })
+    c.clip_top = 0
+    c.clip_end = c.h
+    c.max_queue = 0
+    Desktop.start()
+    Desktop.design(app.style.colors, app.style.values, std.sys.utf8_to_utf16_nul(app.style.font))
+    Desktop.backdrop(c.side, c.rail)
+    sidebar(mut c, app)
+    toolbar(mut c, app)
+    body(mut c, app)
+    if c.rail > 0 {
+        if app.show_queue { queue_panel(mut c, app) } else { summary_rail(mut c, app) }
+    }
+    let _ = transport(mut c, app, false)
+    if app.error.is_empty() && (app.social.op != 0 || !app.flash.is_empty()) {
+        let pending = app.social.op != 0
+        let status = if pending {
+            match app.social.op {
+                1 | 2 | 11 | 12 => "Updating likes…", 3 => "Posting comment…", 4 | 5 => "Updating following…",
+                8 => "Sending message…", 13 => "Adding to playlist…", 14 => "Creating playlist…",
+                16 => "Uploading track…", 17 | 18 => "Updating comment like…", 19 => "Deleting comment…",
+                _ => "Updating repost…"
+            }
+        } else { app.flash.clone() }
+        let span = std.num.clamp(68 + status.len().to_i32() * 7, 176, 387)
+        let left = (c.w - span) / 2
+        Desktop.box(left, c.bottom - 58, span, 41, 12, BORDER)
+        Desktop.box(left + 1, c.bottom - 57, span - 2, 39, 11, MENU)
+        Desktop.glyph(left + 22, c.bottom - 38, 16, if pending { I_REFRESH_CW } else { I_CHECK }, RED)
+        text(left + 40, c.bottom - 58, span - 49, 41, 13, 1, WHITE, status)
+    }
+    if !app.error.is_empty() {
+        let x = c.w / 2 - 228
+        let y = c.bottom - 66
+        Desktop.box(x, y, 456, 46, 9, ERROR_BG)
+        text(x + 16, y, 395, 46, 14, 1, WHITE, app.error)
+        icon(mut c, x + 434, y + 23, I_X, 17, WHITE, .Dismiss)
+    }
+    popup(mut c, app)
+    Desktop.present()
+}
+
+// Hover does not change row geometry. Repaint against the same wallpaper and
+// leave the full hit map intact. Fall back to a full frame around overlays,
+// clipped rows and the cached player shadow.
+priv fn hovered_row(c: Canvas, x: i32, y: i32) -> Option<Hit> {
+    for item in c.list_rows {
+        if item.y <= 32 || item.y + item.h >= c.bottom - 33 { continue }
+        if x >= item.x && x < item.x + item.w && y >= item.y && y < item.y + item.h { return .Some(item) }
+    }
+    .None
+}
+
+priv fn redraw_hover(c: Canvas, app: App, x: i32, y: i32, before: Action, after: Action) -> bool needs { Desktop } {
+    if c.pressed.action != .None || app.menu != 0 || !app.error.is_empty() || app.flash_until != 0 || app.social.op != 0 { return false }
+    let layer = Canvas { w: c.w, h: c.h, side: c.side, bottom: c.bottom, rail: c.rail,
+        mx: c.mx, my: c.my, clip_top: 32, clip_end: c.bottom }
+    if app.page is .Detail(n) {
+        if (before is .Scrub(_) | .Mark(_)) && (after is .Scrub(_) | .Mark(_)) {
+            update_banner(mut layer, app, n, 0, true)
+            return true
+        }
+        return false
+    }
+    if c.list_rows.is_empty() || app.page == .Queue { return false }
+    let old = hovered_row(c, x, y)
+    let next = hovered_row(c, c.mx, c.my)
+    if old.is_none() && next.is_none() { return false }
+    // Also cover a pointer leaving the window or passing between rows.
+    if old.is_none() && before != .None || next.is_none() && after != .None { return false }
+    let previous_y = -1
+    for over in [old, next] {
+        let .Some(item) = over else { continue }
+        if previous_y == item.y { continue }
+        previous_y = item.y
+        let .Select(n) = item.action else { return false }
+        Desktop.clip(item.x - 1, item.y - 1, item.w + 2, item.h + 2)
+        Desktop.backdrop(c.side, c.rail)
+        row(mut layer, app, item.x + 7, item.y, item.w - 14, n)
+        Desktop.clip(0, 0, 0, 0)
+        Desktop.banner_end(item.x - 1, item.y - 1, item.w + 2, item.h + 2)
+    }
+    if old.is_none() || next.is_none() { Desktop.action(if next.is_some() { 6 } else { 5 }) }
+    true
+}

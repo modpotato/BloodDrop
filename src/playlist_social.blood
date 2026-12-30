@@ -1,0 +1,69 @@
+namespace blooddrop
+
+// Personalized mixes have a SoundCloud URN in place of a numeric playlist ID.
+priv fn system_link(value: str) -> bool {
+    let prefix = "soundcloud:system-playlists:"
+    if !value.starts_with(prefix) || value.len() <= prefix.len() || value.len() > 180 { return false }
+    for c in value[prefix.len()..value.len()].chars() {
+        if !(c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 45 || c == 58 || c == 95) { return false }
+    }
+    true
+}
+
+priv fn read_mix_likes(root: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let list = root.field("collection")?
+    let rows: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    while rows.len() < 5000 {
+        let .Some(item) = list.next_elem()? else { break }
+        let key = item.as_str()?
+        if system_link(key) && seen.insert(key.clone()) { rows.push(move key) }
+    }
+    move rows
+}
+
+priv fn can_save_set(card: Card) -> bool {
+    if card.url.contains("/discover/sets/") { system_link(card.system) }
+    else { card.source > 0 && card.url.contains("/sets/") }
+}
+
+priv fn saved_set(home: Discovery, card: Card) -> bool {
+    if card.group == "saved" { return true }
+    if !card.system.is_empty() { return home.liked_mixes.contains(card.system) }
+    card.source > 0 && home.liked_sets.contains(card.source)
+}
+
+priv fn set_action(mut app: App, k: u64, repost: bool) needs { Desktop } {
+    if k >= app.home.cards.len() || !can_save_set(app.home.cards[k]) || account_required(mut app) { return }
+    let urn = app.home.cards[k].system.clone()
+    let id = app.home.cards[k].source
+    if repost {
+        if !urn.is_empty() || id == 0 || app.home.cards[k].creator == app.home.handle { return }
+        let op = if app.home.reposted_sets.contains(id) { UNREPOST_SET } else { REPOST_SET }
+        let _ = submit_change(mut app, op, id)
+    } else {
+        let op = if saved_set(app.home, app.home.cards[k]) { UNLIKE_SET } else { LIKE_SET }
+        let target = if urn.is_empty() { id } else { app.web_user }
+        app.social.system = move urn
+        if !submit_change(mut app, op, target) { app.social.system = "" }
+    }
+}
+
+priv fn save_set_receipt(mut app: App, id: u64, system: str, add: bool) {
+    if system.is_empty() { app.home.liked_sets = remember_first(app.home.liked_sets, id, add) }
+    else {
+        let mixes: Vec<str> = []
+        if add { mixes.push(system.clone()) }
+        for previous in app.home.liked_mixes { if previous != system { mixes.push(previous.clone()) } }
+        app.home.liked_mixes = move mixes
+    }
+    app.sync.loaded[24] = false
+    if !add {
+        for k in 0..app.home.cards.len() {
+            let same = if system.is_empty() { app.home.cards[k].system.is_empty() && app.home.cards[k].source == id }
+                       else { app.home.cards[k].system == system }
+            if same && app.home.cards[k].group == "saved" { app.home.cards[k].group = "catalog" }
+        }
+    }
+    notify(mut app, if add { "Saved to your library" } else { "Removed from your library" })
+}

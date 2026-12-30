@@ -1,0 +1,302 @@
+namespace blooddrop
+
+priv struct Activity {
+    user: u64, kind: str, date: str, body: str, track: Option<u64> = .None
+}
+
+priv struct Note { text: str, sender: u64, date: str }
+
+priv struct Conversation {
+    person: u64, last: str = "", date: str = "", unread: bool = false
+    notes: Vec<Note> = []
+}
+
+priv fn thread_for(app: App, p: u64) -> Option<u64> {
+    for i in 0..app.sync.messages.len() {
+        if app.sync.messages[i].person == p { return .Some(i) }
+    }
+    .None
+}
+
+priv fn ensure_thread(mut app: App, p: u64) -> u64 {
+    if thread_for(app, p) is .Some(i) { return i }
+    let index = app.sync.messages.len()
+    app.sync.messages.push(Conversation { person: p })
+    index
+}
+
+priv fn parse_note(row: std.json.Cursor) -> Option<Note> {
+    let .Ok(sender) = try row.field("sender") else { return .None }
+    let id = resource_id(sender, "users")
+    if id == 0 { return .None }
+    let text = (row.str_or("content", "") ?? "").trim()
+    if text.is_empty() { return .None }
+    .Some(Note { sender: id, text: move text, date: row.str_or("sent_at", "") ?? "" })
+}
+
+priv fn private_page(mut app: App, topic: i32, data: [u8], more: bool) -> bool {
+    let root = std.json.Cursor.new(data)
+    let .Ok(list) = try root.field("collection") else { return false }
+    let inbox: Vec<Conversation> = []
+    let notices: Vec<Activity> = []
+    let notes: Vec<Note> = []
+    let target = app.sync.target
+    while true {
+        let .Ok(row) = try list.next_elem() else { return false }
+        let .Some(item) = row else { break }
+        if topic == 27 {
+            let .Ok(actor) = try item.field("user") else { continue }
+            let .Some(p) = add_person(mut app, actor, false) else { continue }
+            let kind = item.str_or("type", "") ?? ""
+            let comment = item.field("comment") ?? item
+            let notice = Activity { user: p, kind: move kind, date: item.str_or("created_at", "") ?? "",
+                body: comment.str_or("body", "") ?? "" }
+            if (try item.field("track")) is .Ok(track) {
+                if (remote_track(track, false) ?? .None) is .Some(t) { notice.track = .Some(catalog_song(mut app, t.clone())) }
+            }
+            notices.push(move notice)
+        } else if topic == 28 {
+            let .Ok(users) = try item.field("users") else { continue }
+            let person: Option<u64> = .None
+            let own = false
+            while true {
+                let .Some(user) = users.next_elem() ?? .None else { break }
+                if resource_id(user, "users") == app.web_user { own = true }
+                else { person = add_person(mut app, user, false) }
+            }
+            let .Some(p) = person else { continue }
+            if !own { continue }
+            let chat = Conversation { person: p, unread: !(item.bool_or("read", true) ?? true) }
+            if (try item.field("last_message")) is .Ok(message) {
+                if parse_note(message) is .Some(note) {
+                    chat.last = note.text.clone()
+                    chat.date = note.date.clone()
+                }
+            }
+            inbox.push(move chat)
+        } else if topic == 29 {
+            if parse_note(item) is .Some(note) {
+                if note.sender != app.web_user && note.sender != target { continue }
+                notes.push(move note)
+            }
+        }
+    }
+    if topic == 27 {
+        if !more { app.sync.activity.clear() }
+        for notice in move notices { app.sync.activity.push(move notice) }
+    } else if topic == 28 {
+        if !more { app.sync.messages.clear() }
+        for chat in move inbox {
+            if thread_for(app, chat.person).is_none() { app.sync.messages.push(move chat) }
+        }
+        app.sync.loaded[29] = false
+    } else if topic == 29 {
+        let .Conversation(p) = app.page else { return false }
+        if app.browse.people[p].id != target { return false }
+        let i = ensure_thread(mut app, p)
+        if !more { app.sync.messages[i].notes.clear() }
+        for note in move notes { app.sync.messages[i].notes.push(move note) }
+        app.sync.selected = .Some(p)
+    }
+    true
+}
+
+priv fn open_thread(mut app: App, p: u64) {
+    let target = app.browse.people[p].id
+    if app.sync.selected != .Some(p) {
+        app.sync.loaded[29] = false
+        app.sync.failed[29] = false
+        app.sync.cursors[29] = ""
+    }
+    if app.sync.draft.track == target { return }
+    let previous = std.mem.replace(mut app.sync.draft, Draft { track: target })
+    if !previous.text.is_empty() { app.sync.saved.push(move previous) }
+    for i in 0..app.sync.saved.len() {
+        if app.sync.saved[i].track == target {
+            app.sync.draft = app.sync.saved[i].clone()
+            let _ = app.sync.saved.try_remove(i)
+            break
+        }
+    }
+}
+
+priv fn send_note(mut app: App) needs { Desktop } {
+    let .Conversation(p) = app.page else { return }
+    let id = app.browse.people[p].id
+    if id == 0 || id == app.web_user || app.sync.draft.track != id || app.sync.draft.text.trim().is_empty() { return }
+    let _ = submit_change(mut app, SEND_NOTE, id)
+}
+
+priv fn sent_note(mut app: App, id: u64) {
+    let sent = std.mem.replace(mut app.sync.sent, Draft {})
+    if sent.track != id { return }
+    if app.sync.draft.track == id && app.sync.draft.text == sent.text { app.sync.draft = Draft { track: id } }
+    for i in 0..app.sync.saved.len() {
+        if app.sync.saved[i].track == id && app.sync.saved[i].text == sent.text {
+            let _ = app.sync.saved.try_remove(i)
+            break
+        }
+    }
+    for p in 0..app.browse.people.len() {
+        if app.browse.people[p].id != id { continue }
+        let i = ensure_thread(mut app, p)
+        let chat = std.mem.replace(mut app.sync.messages[i], Conversation { person: p })
+        let old = std.mem.take(mut chat.notes)
+        chat.last = sent.text.trim()
+        chat.date = ""
+        chat.unread = false
+        chat.notes.push(Note { text: chat.last.clone(), sender: app.web_user, date: "" })
+        for message in move old { chat.notes.push(move message) }
+        app.sync.messages[i] = move chat
+        app.sync.loaded[28] = false
+        if app.page == .Conversation(p) { app.scroll = 0 }
+        break
+    }
+}
+
+priv fn inbox_end(mut c: Canvas, app: App, x: i32, y: i32, w: i32, topic: i32) -> i32 needs { Desktop } {
+    if app.sync.cursors[topic.to_u64()].is_empty() { return 0 }
+    let busy = app.sync.op != 0
+    muted_button(mut c, x + w / 2 - 92, y + 15, 184, I_CHEVRON_DOWN, if busy { "Loading…" } else { "Load more" },
+        if busy { .None } else { .Read(topic, true) })
+    70
+}
+
+priv fn activity_list(mut c: Canvas, app: App, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let top = y
+    for a in app.sync.activity {
+        let artist = app.browse.people[a.user]
+        let copy = if a.kind.contains("comment") { "commented on your track" }
+            else if a.kind.contains("repost") { "reposted your track" }
+            else if a.kind.contains("follow") { "started following you" }
+            else if a.kind.contains("like") || a.kind.contains("favorite") { "liked your track" }
+            else if a.kind.contains("mention") { "mentioned you" } else { a.kind.replace("_", " ") }
+        let height = if a.body.is_empty() { 89 } else { 113 }
+        if top < c.bottom && top + height > c.clip_top {
+            let dest: Action = if a.track is .Some(n) { .Go(.Detail(n)) } else { .Person(a.user) }
+            let hot = hit(mut c, x, top, w, height, dest)
+            if hot { Desktop.box(x, top, w, height, 8, SURFACE) }
+            portrait(x + 9, top + 17, 52, artist.avatar)
+            let hover = hit(mut c, x + 8, top + 10, 56, 61, .Person(a.user))
+            let name = hit(mut c, x + 76, top + 12, std.num.min(w - 285, width_of(artist.name, 15, 1) + 16), 24, .Person(a.user))
+            text(x + 76, top + 12, w - 305, 24, 15, 1, if name || hover { RED } else { WHITE }, artist.name)
+            text(x + 76, top + 37, w - 292, 23, 13, 0, MUTED, copy)
+            if !a.body.is_empty() { text(x + 76, top + 61, w - 204, 25, 14, 0, WHITE, a.body) }
+            let time_x = x + w - if a.track.is_some() { 211 } else { 132 }
+            right(time_x, top + 12, 120, 23, 12, MUTED, time_ago(a.date))
+            if a.track is .Some(n) {
+                cover(app.songs[n], x + w - 71, top + 13, 59, 6)
+                text(x + 76, top + height - 30, w - 173, 21, 13, 1, SOFT, app.songs[n].title)
+            }
+            Desktop.box(x, top + height - 1, w, 1, 0, EDGE)
+        }
+        top += height
+    }
+    top += inbox_end(mut c, app, x, top, w, 27)
+    top - y
+}
+
+priv fn conversation_page(mut c: Canvas, app: App, p: u64, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let artist = app.browse.people[p]
+    let top = y
+    let over = hit(mut c, x, top, w - 143, 71, .Person(p))
+    portrait(x, top + 1, 58, artist.avatar)
+    text(x + 72, top + 2, w - 211, 28, 20, 1, if over { RED } else { WHITE }, artist.name)
+    text(x + 72, top + 31, w - 211, 22, 13, 0, MUTED, "${compact(artist.followers)} followers")
+    muted_button(mut c, x + w - 133, top + 14, 133, I_USER, "View artist", .Person(p))
+    top += 83
+    let pending = app.social.op == SEND_NOTE && app.social.target == artist.id
+    let d = app.sync.draft
+    let edit = app.sync.input && !pending
+    let hover = !pending && hit(mut c, x, top, w - 117, 47, .MessageEdit)
+    Desktop.box(x, top, w - 117, 47, 11, if edit { RED } else if hover { MUTED } else { BORDER })
+    Desktop.box(x + 1, top + 1, w - 119, 45, 10, PANEL)
+    if d.text.is_empty() { text(x + 18, top, w - 200, 47, 14, 0, MUTED, "Write a message") }
+    if edit { paint_field(x + 14, top + 5, w - 205, 37, 15, d.text, d.caret, d.select_all) }
+    else if !d.text.is_empty() { text(x + 14, top, w - 205, 47, 15, 0, WHITE, d.text) }
+    right(x + w - 186, top, 55, 47, 12, MUTED, "${text_count(d.text)}/500")
+    if pending || d.text.trim().is_empty() {
+        muted_button(mut c, x + w - 105, top + 6, 105, I_SEND, if pending { "Sending" } else { "Send" }, .None)
+    } else { fill_button(mut c, x + w - 105, top + 6, 105, I_SEND, "Send", .MessageSend) }
+    top += 76
+    let selected = thread_for(app, p)
+    let has_messages = if selected is .Some(i) { !app.sync.messages[i].notes.is_empty() } else { false }
+    if !has_messages {
+        if app.sync.op != 0 { skeleton(x, top, w, 2); top += 136 }
+        else if app.sync.failed[29] {
+            top += content_message(mut c, x, top, w, I_MAIL, "No conversation loaded", "Start a conversation above or reload earlier messages.", "Refresh", .Read(29, false))
+        } else {
+            top += content_message(mut c, x, top, w, I_MAIL, "Start a conversation", "Send your first message to ${artist.name}.", "", .None)
+        }
+    } else if selected is .Some(i) {
+        title_line(mut c, x, top, w, "Recent messages", I_MAIL, .None)
+        top += 51
+        for j in 0..app.sync.messages[i].notes.len() {
+            let note = app.sync.messages[i].notes[j]
+            let me = note.sender == app.web_user
+            let photo = if me { avatar(app) } else { artist.avatar }
+            if top < c.bottom && top > -46 { portrait(x + 3, top, 38, photo) }
+            text(x + 54, top, w - 190, 21, 14, 1, if me { RED } else { WHITE }, if me { "You" } else { artist.name })
+            right(x + w - 123, top, 122, 21, 12, MUTED, if note.date.is_empty() { "Just now" } else { time_ago(note.date) })
+            let height = Desktop.paragraph(x + 54, top + 25, w - 61, 4096, SOFT, std.sys.utf8_to_utf16_nul(note.text))
+            top += 50 + std.num.clamp(height, 20, 4096)
+            if !note_link(note.text).is_empty() {
+                muted_button(mut c, x + 54, top - 14, 163, I_LINK, "Open in BloodDrop", .MessageLink(i, j))
+                top += 42
+            }
+        }
+        top += inbox_end(mut c, app, x, top, w, 29)
+    }
+    top - y
+}
+
+priv fn inbox_page(mut c: Canvas, app: App, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let alerts = app.page == .Notifications
+    let topic = needed_topic(app)
+    let top = y
+    Desktop.box(x, top + 40, w, 1, 0, EDGE)
+    tab_button(mut c, x, top, 104, "Notifications", alerts, .Go(.Notifications))
+    tab_button(mut c, x + 131, top, 80, "Messages", !alerts, .Go(.Messages))
+    if app.web_user == 0 || app.offline || app.api || app.reconnect {
+        let title = if app.offline { "You’re offline" } else if app.reconnect { "Reconnect your SoundCloud account" } else { "Sign in with SoundCloud" }
+        let action: Action = if app.offline { .Offline } else if app.reconnect && !app.api { .Web(9) } else { .Go(.Accounts) }
+        return 71 + content_message(mut c, x, top + 71, w, if alerts { I_BELL } else { I_MAIL }, title,
+            if alerts { "See new likes, follows, reposts and comments." } else { "Read and reply to your SoundCloud conversations." },
+            if app.offline { "Go online" } else if app.reconnect { "Reconnect" } else { "Sign in" }, action)
+    }
+    icon(mut c, x + w - 18, top + 19, I_REFRESH_CW, 17, SOFT, if app.sync.op > 0 { .None } else { .Read(topic, false) })
+    if !alerts {
+        let hover = hit(mut c, x + w - 178, top + 2, 131, 35, .Search)
+        Desktop.glyph(x + w - 164, top + 20, 14, I_PLUS, RED)
+        text(x + w - 147, top + 2, 100, 35, 13, 1, if hover { WHITE } else { RED }, "Find an artist")
+    }
+    top += 65
+    if app.page is .Conversation(p) { return conversation_page(mut c, app, p, x, top, w) + 79 }
+    let empty = if alerts { app.sync.activity.is_empty() } else { app.sync.messages.is_empty() }
+    if empty {
+        if app.sync.op != 0 { skeleton(x, top, w, 4); return 367 }
+        if app.sync.failed[topic.to_u64()] {
+            return 71 + content_message(mut c, x, top, w, I_CLOUD_OFF, "Couldn’t load this page", "Check your connection or try again.", "Reload", .Read(topic, false))
+        }
+        return 71 + content_message(mut c, x, top, w, if alerts { I_BELL } else { I_MAIL },
+            if alerts { "You’re all caught up" } else { "No conversations yet" },
+            if alerts { "New activity on your tracks will appear here." } else { "Open an artist’s profile and choose the envelope to start a conversation." },
+            if alerts { "Open feed" } else { "Find an artist" }, if alerts { .Go(.Feed) } else { .Search })
+    }
+    if alerts { return 81 + activity_list(mut c, app, x, top, w) }
+    for chat in app.sync.messages {
+        if top < c.bottom && top > -85 {
+            let artist = app.browse.people[chat.person]
+            let hot = hit(mut c, x, top, w, 84, .Go(.Conversation(chat.person)))
+            if hot { Desktop.box(x, top, w, 84, 9, SURFACE) }
+            portrait(x + 12, top + 14, 55, artist.avatar)
+            text(x + 82, top + 14, w - 239, 26, 16, 1, WHITE, artist.name)
+            text(x + 82, top + 42, w - 119, 22, 14, 0, if chat.unread { WHITE } else { MUTED }, chat.last)
+            right(x + w - 150, top + 14, 132, 25, 12, MUTED, if chat.date.is_empty() { "Just now" } else { time_ago(chat.date) })
+            if chat.unread { Desktop.box(x + w - 25, top + 49, 9, 9, 5, RED) }
+            Desktop.box(x, top + 83, w, 1, 0, EDGE)
+        }
+        top += 85
+    }
+    top + inbox_end(mut c, app, x, top, w, 28) - y + 14
+}

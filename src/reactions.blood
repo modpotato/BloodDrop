@@ -1,0 +1,107 @@
+namespace blooddrop
+
+// Reaction state is scoped to the open track and the web account. Keep
+// comment identifiers as decimal strings across the JavaScript boundary.
+priv const HEART_COMMENT: i32 = 17
+priv const UNHEART_COMMENT: i32 = 18
+priv const REMOVE_COMMENT: i32 = 19
+priv const REACTIONS: i32 = 39
+
+priv fn reaction_batch(app: App) -> Vec<str> {
+    let batch: Vec<str> = []
+    if !(app.page is .Detail(_)) || app.detail.artist_id == 0 || app.detail.id == 0 ||
+        app.web_user == 0 || app.api || app.offline || app.reconnect { return [] }
+    for item in app.detail.comments {
+        if item.id > 0 && !item.reactions {
+            batch.push("${item.id}")
+            if batch.len() == 50 { break }
+        }
+    }
+    move batch
+}
+
+priv fn receive_reactions(mut app: App, root: std.json.Cursor) -> bool {
+    if app.sync.op != REACTIONS || app.sync.target == 0 || app.sync.target != app.detail.id { return false }
+    let .Ok(rows) = try root.field("collection") else { return false }
+    let touched = false
+    for _ in 0..50i32 {
+        let .Some(row) = rows.next_elem() ?? .None else { break }
+        if (row.str_or("track_id", "") ?? "") != "${app.detail.id}" { continue }
+        let id = std.num.parse_u64(row.str_or("id", "") ?? "") ?? 0
+        if id == 0 { continue }
+        let .Ok(value) = try row.field("likes_count") else { continue }
+        let .Ok(likes) = try value.as_u64() else { continue }
+        let .Ok(liked) = try row.bool_or("liked", false) else { continue }
+        let .Ok(artist) = try row.bool_or("creator_liked", false) else { continue }
+        for j in 0..app.detail.comments.len() {
+            if app.detail.comments[j].id != id { continue }
+            app.detail.comments[j].likes = likes
+            app.detail.comments[j].liked = liked
+            app.detail.comments[j].artist_liked = artist
+            app.detail.comments[j].reactions = true
+            touched = true
+            break
+        }
+    }
+    if touched { app.detail.need_reactions = !reaction_batch(app).is_empty() }
+    touched
+}
+
+priv fn change_reaction(mut app: App, cid: u64, remove: bool) needs { Desktop } {
+    let .Detail(n) = app.page else { return }
+    let track = app.detail.id
+    if track == 0 || app.songs[n].id != track || cid == 0 || account_required(mut app) { return }
+    if app.api { app.error = "Sign in with SoundCloud to manage comment reactions."; return }
+    for item in app.detail.comments {
+        if item.id != cid { continue }
+        if remove {
+            if item.owner != app.web_user { return }
+        } else if !item.reactions {
+            if app.sync.op != REACTIONS { read_account(mut app, REACTIONS, false) }
+            return
+        }
+        let op = if remove { REMOVE_COMMENT } else if item.liked { UNHEART_COMMENT } else { HEART_COMMENT }
+        app.social.comment = cid
+        if !submit_change(mut app, op, track) { app.social.comment = 0 }
+        return
+    }
+}
+
+priv fn apply_reaction(mut app: App, track: u64, cid: u64, add: bool) {
+    if track != app.detail.id || cid == 0 { return }
+    for i in 0..app.detail.comments.len() {
+        if app.detail.comments[i].id != cid { continue }
+        if app.detail.comments[i].liked != add {
+            app.detail.comments[i].likes = updated_count(app.detail.comments[i].likes, add)
+        }
+        app.detail.comments[i].liked = add
+        app.detail.comments[i].reactions = true
+        if app.detail.artist_id == app.web_user { app.detail.comments[i].artist_liked = add }
+        break
+    }
+}
+
+priv fn remove_receipt(mut app: App, track: u64, cid: u64) {
+    if app.detail.id == track {
+        for i in 0..app.detail.comments.len() {
+            if app.detail.comments[i].id != cid || app.detail.comments[i].owner != app.web_user { continue }
+            let _ = app.detail.comments.try_remove(i)
+            break
+        }
+    }
+    for p in 0..app.browse.people.len() {
+        if app.browse.people[p].id != app.web_user { continue }
+        let tab = std.mem.replace(mut app.browse.people[p].tabs[9], Listing {})
+        for i in 0..tab.comments.len() {
+            if tab.comments[i].id == cid {
+                let song = tab.comments[i].song
+                let _ = tab.comments.try_remove(i)
+                if !(for row in tab.comments { if row.song == song { break true } } else { false }) {
+                    tab.songs = without(tab.songs, song)
+                }
+                break
+            }
+        }
+        app.browse.people[p].tabs[9] = move tab
+    }
+}

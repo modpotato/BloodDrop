@@ -1,0 +1,59 @@
+namespace blooddrop
+
+test "web account imports only display fields and separates local data" {
+    provide { std.sys.MemFs } {
+        let raw = r#"{"id":27,"username":"⠀","permalink":"listener","email":"OMIT","auth":"OMIT"}"#
+        let user = identity(std.bytes.of_str(raw))?
+        assert user.is_some()
+        if user is .Some(u) {
+            assert u.name == "listener"
+            create_web_account(12, u)?
+        }
+        let app = restore_profile(12)
+        assert app.web_user == 27 && app.home.handle == "listener"
+        assert !std.sys.Fs.read_text(".local/accounts/12/library/index.json")?.contains("OMIT")
+        assert !std.sys.Fs.read_text(".local/accounts/12/library/home.json")?.contains("OMIT")
+        assert restore_profile(0).web_user == 0
+        assert (identity(std.bytes.of_str(r#"{"id":0,"username":"Alice"}"#))?).is_none()
+        assert (identity(std.bytes.of_str(r#"{"id":42,"permalink":"a/b"}"#))?).is_none()
+    }
+}
+
+test "web track lists unwrap liked tracks, history and station tracks" {
+    provide { std.sys.MemFs } {
+        create_web_account(11, Identity { name: "Listener", id: 1, handle: "listener" })?
+        let app = restore_profile(11)
+        let data = r#"{"collection":[{"track":{"kind":"track","id":42,"title":"Demo","permalink_url":"https://soundcloud.com/artist/demo","user":{"username":"Artist"},"secret_token":"OMIT"}},{"track":{"kind":"track","sharing":"private","id":3,"title":"Private","permalink_url":"https://soundcloud.com/a/p","user":{"username":"Artist"}}}]}"#
+        for kind in [1i32, 2, 3] {
+            let result = web_tracks(std.bytes.of_str(data), kind)?
+            assert result.len() == 1
+            merge_web_tracks(mut app, move result, kind)
+        }
+        let mix = r#"{"collection":[{"items":{"collection":[{"kind":"playlist","tracks":[{"id":55,"title":"Next","permalink_url":"https://soundcloud.com/artist/next","user":{"username":"Artist"}}]}]}}]}"#
+        let result = web_tracks(std.bytes.of_str(mix), 6)?
+        assert result.len() == 1 && result[0].id == 55
+        merge_web_tracks(mut app, move result, 6)
+        cache_web_library(app)?
+        let saved = std.sys.Fs.read_text(".local/accounts/11/library/index.json")?
+        assert !saved.contains("OMIT") && !saved.contains("Private")
+        let loaded = restore_profile(11)
+        assert rows(loaded, .Library).len() == 2
+        assert rows(loaded, .History).len() == 1 && rows(loaded, .Feed).len() == 1
+        assert rows(loaded, .Likes).len() == 1 && loaded.prefs.queue.len() == 2
+    }
+}
+
+test "streamable URLs enter queues only in online mode" {
+    let app = App { songs: [
+        Track { id: 42, title: "Remote", artist: "Artist", url: "https://soundcloud.com/artist/track" },
+        Track { id: 43, title: "Bad", artist: "Artist", url: "https://unrelated.invalid/a/b" },
+        Track { id: 44, title: "Local", artist: "Artist", path: "test.wav" }
+    ] }
+    assert playable(app, 0) && !playable(app, 1)
+    enqueue(mut app, 0)
+    enqueue(mut app, 1)
+    assert app.prefs.queue.len() == 1 && app.prefs.queue[0] == 42
+    app.offline = true
+    assert !playable(app, 0) && playable(app, 2)
+    assert first_playable(app, [0, 1, 2]) == .Some(2)
+}

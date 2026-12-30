@@ -1,0 +1,246 @@
+namespace blooddrop
+
+// The process can have a developer token while a different (web or
+// offline) profile is selected. Only the verified API profile may use it.
+priv fn playback_source(app: App) -> i32 {
+    if app.api && app.api_verified && !app.reconnect && app.web_user != 0 && app.profile != 0 { 3 } else { 1 }
+}
+
+priv fn load_track(mut app: App, play_now: bool) needs { AudioHost } {
+    app.browse.play_set = .None
+    let n = current(app)
+    if app.resolving != 0 && app.resolving != OWNER_STREAM { AudioHost.cancel() }
+    app.resolving = 0
+    AudioHost.command(0, 0)
+    audio_stop()
+    app.streaming = false
+    app.buffering = false
+    app.recorded = false
+    app.playing = false
+    app.loaded = false
+    app.error = ""
+    if app.standby { app.length = 0; return }
+    if !app.offline && (can_stream(app.songs[n]) || can_play_upload(app, n)) {
+        app.length = app.songs[n].duration
+        if app.prefs.position >= app.length { app.prefs.position = 0 }
+        if play_now {
+            app.streaming = true
+            app.buffering = true
+            app.playing = true
+            app.loaded = true
+            if app.songs[n].private_upload {
+                // Account sync resolves the selected upload in its owning
+                // profile. Never pass a private ID to the public resolver.
+                app.resolving = OWNER_STREAM
+                return
+            }
+            app.resolving = AudioHost.resolve(playback_source(app), app.songs[n].id, std.sys.utf8_to_utf16_nul(app.songs[n].url))
+            if app.resolving == 0 {
+                app.streaming = false
+                app.playing = false
+                app.buffering = false
+                app.loaded = false
+                app.error = "Could not start SoundCloud playback. Try again."
+            }
+        }
+        return
+    }
+    if app.songs[n].path.is_empty() {
+        app.length = 0
+        if play_now { app.error = "Turn off offline mode to play this track." }
+        return
+    }
+    let length = audio_open(app.songs[n].path)
+    app.length = length
+    if length == 0 {
+        app.error = "Could not open this audio file. Check its location and format."
+        return
+    }
+    app.loaded = true
+    if app.songs[n].id >= LOCAL_BASE { app.songs[n].duration = length }
+    let _ = audio_volume(if app.muted { 0 } else { app.prefs.volume })
+    if app.prefs.position >= length { app.prefs.position = 0 }
+    if app.prefs.position > 0 { let _ = audio_seek(app.prefs.position) }
+    if play_now { resume(mut app) }
+}
+
+priv fn resume(mut app: App) needs { AudioHost } {
+    app.playing = audio_play()
+    if !app.playing {
+        app.error = "Playback failed. Try another file."
+        return
+    }
+    record_history(mut app)
+}
+
+priv fn record_history(mut app: App) {
+    if app.songs[current(app)].private_upload { return }
+    let id = app.prefs.queue[app.prefs.cursor]
+    let history: Vec<u64> = [id]
+    for old in app.prefs.history {
+        if old != id && history.len() < 200 { history.push(old) }
+    }
+    app.prefs.history = move history
+}
+
+priv fn toggle_play(mut app: App) needs { AudioHost } {
+    if app.standby { go(mut app, if app.offline { .Files } else { .Search }); return }
+    app.browse.play_set = .None
+    if app.streaming {
+        app.playing = !app.playing
+        AudioHost.command(1, if app.playing { 1 } else { 0 })
+        return
+    }
+    if !app.loaded { load_track(mut app, true) }
+    else if app.playing {
+        if audio_pause() {
+            app.playing = false
+            app.prefs.position = audio_position()
+        }
+    } else { resume(mut app) }
+}
+
+priv fn jump(mut app: App, cursor: u64) needs { AudioHost } {
+    if cursor >= app.prefs.queue.len() { return }
+    app.prefs.cursor = cursor
+    app.prefs.position = 0
+    app.qscroll = 0
+    load_track(mut app, true)
+}
+
+priv fn start_list(mut app: App, list: Vec<u64>, selected: u64) needs { AudioHost } {
+    let queue: Vec<u64> = []
+    let cursor: u64 = 0
+    for n in list {
+        if !playable(app, n) { continue }
+        if n == selected { cursor = queue.len() }
+        queue.push(app.songs[n].id)
+    }
+    if queue.is_empty() { return }
+    app.standby = false
+    app.prefs.queue = move queue
+    app.original = []
+    jump(mut app, cursor)
+}
+
+priv fn step(mut app: App, next: bool, automatic: bool) needs { AudioHost } {
+    if app.standby { return }
+    let cursor = app.prefs.cursor
+    let count = app.prefs.queue.len()
+    if automatic && app.prefs.repeat == 2 { jump(mut app, cursor); return }
+    if !next {
+        if app.prefs.position > 3000 || cursor == 0 { jump(mut app, cursor) }
+        else { jump(mut app, cursor - 1) }
+    } else if cursor + 1 < count { jump(mut app, cursor + 1) }
+    else if !automatic || app.prefs.repeat == 1 { jump(mut app, 0) }
+    else {
+        app.playing = false
+        app.prefs.position = 0
+        if app.streaming { load_track(mut app, false) }
+        else { let _ = audio_seek(0) }
+    }
+}
+
+priv fn tick(mut app: App) needs { AudioHost } {
+    if app.streaming {
+        if app.resolving == OWNER_STREAM { return }
+        if app.resolving != 0 { poll_resolver(mut app); return }
+        let pos: i32 = 0
+        let duration: i32 = 0
+        let state = AudioHost.status(mut pos, mut duration)
+        if state < 0 {
+            load_track(mut app, false)
+            app.error = if state == -2 { "Windows could not open the audio source." }
+                        else { "SoundCloud stream unavailable or unsupported." }
+            return
+        }
+        if state == 4 { step(mut app, true, true); return }
+        app.buffering = state == 1
+        if state == 2 || state == 3 {
+            app.playing = state == 2
+            if app.playing && !app.recorded {
+                record_history(mut app)
+                app.recorded = true
+            }
+        }
+        app.prefs.position = pos.to_u64()
+        if duration > 0 { app.length = duration.to_u64() }
+        return
+    }
+    if !app.playing { return }
+    app.prefs.position = audio_position()
+    if audio_ended() { step(mut app, true, true) }
+}
+
+priv fn seek(mut app: App, pos: u64) needs { AudioHost } {
+    app.browse.play_set = .None
+    let target = std.num.min(pos, app.length)
+    if !app.offline && (can_stream(app.songs[current(app)]) || app.songs[current(app)].private_upload) {
+        app.prefs.position = std.num.min(target, 86399999)
+        if app.streaming { AudioHost.command(3, app.prefs.position.to_i32()) }
+        return
+    }
+    if !app.loaded { return }
+    if audio_seek(target) { app.prefs.position = target }
+}
+
+priv fn volume(mut app: App, percent: u64) needs { AudioHost } {
+    app.prefs.volume = std.num.min(100, percent)
+    app.muted = false
+    apply_volume(app)
+}
+
+priv fn apply_volume(app: App) needs { AudioHost } {
+    let v = if app.muted { 0 } else { app.prefs.volume }
+    if app.streaming { AudioHost.command(2, v.to_i32()) }
+    else { let _ = audio_volume(v) }
+}
+
+priv fn shuffle(mut app: App, seed: u64) {
+    let cursor = app.prefs.cursor
+    let id = app.prefs.queue[cursor]
+    if app.original.is_empty() {
+        app.original = app.prefs.queue.clone()
+        app.prefs.queue.swap(0, cursor)
+        app.prefs.cursor = 0
+        let rng = std.rand.seeded(seed)
+        let count = app.prefs.queue.len()
+        for i in 1..count { app.prefs.queue.swap(i, i + rng.below(count - i)) }
+    } else {
+        app.prefs.queue = std.mem.take(mut app.original)
+        for i in 0..app.prefs.queue.len() {
+            if id == app.prefs.queue[i] { app.prefs.cursor = i; break }
+        }
+    }
+    app.qscroll = 0
+}
+
+priv fn queue_error(app: App) -> str {
+    if app.offline { "This track is unavailable offline." } else { "This track can’t be played in BloodDrop." }
+}
+
+priv fn enqueue(mut app: App, n: u64) {
+    let id = app.songs[n].id
+    if !playable(app, n) { return }
+    if app.standby {
+        app.prefs.queue = [id]
+        app.prefs.cursor = 0
+        app.prefs.position = 0
+        app.length = app.songs[n].duration
+        app.standby = false
+        app.original.clear()
+        return
+    }
+    if app.prefs.queue.contains(id) { return }
+    app.prefs.queue.push(id)
+    app.original = []
+}
+
+priv fn add_file(mut app: App, path: str) {
+    if !audio_local_path(path) || app.prefs.files.contains(path) { return }
+    let t = local_file(app.prefs.files.len(), path)
+    app.prefs.files.push(path.clone())
+    app.songs.push(move t)
+    let n = app.songs.len() - 1
+    enqueue(mut app, n)
+}

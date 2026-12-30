@@ -1,0 +1,63 @@
+namespace blooddrop
+
+priv fn upcoming(app: App, n: u64) -> Option<u64> {
+    for i in (app.prefs.cursor + 1)..app.prefs.queue.len() {
+        if app.prefs.queue[i] == app.songs[n].id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn move_queue(mut app: App, from: u64, to: u64) {
+    let end = app.prefs.queue.len()
+    if from == to || from <= app.prefs.cursor || to <= app.prefs.cursor || from >= end || to >= end { return }
+    let id = app.prefs.queue[from]
+    let i = from
+    while i < to {
+        app.prefs.queue[i] = app.prefs.queue[i + 1]
+        i += 1
+    }
+    while i > to {
+        app.prefs.queue[i] = app.prefs.queue[i - 1]
+        i -= 1
+    }
+    app.prefs.queue[to] = id
+    app.original.clear()
+}
+
+// The grip and the rest of its row share a drop zone. Scrolling while
+// dragging can move a song beyond the first screen of the queue.
+priv fn queue_grip(mut c: Canvas, i: u64, left: i32, top: i32, w: i32, h: i32, x: i32) needs { Desktop } {
+    let over = hit(mut c, x - 13, top, 26, h, .QueueDrag(i))
+    let active = c.pressed.action == .QueueDrag(i)
+    Desktop.glyph(x, top + h / 2, 16, I_GRIP_VERTICAL, if active { RED } else if over { WHITE } else { MUTED })
+    if c.pressed.action is .QueueDrag(from) {
+        if i != from && inside(c, left, top, w, h) {
+            Desktop.box(left, if i < from { top } else { top + h - 3 }, w, 3, 1, RED)
+        }
+    }
+}
+
+priv fn drop_queue(mut app: App, c: Canvas, from: u64) {
+    if c.my < 32 || c.my >= c.bottom || c.mx < c.side || c.mx >= c.w { return }
+    let panel = app.show_queue && c.rail > 0 && c.mx >= c.w - c.rail
+    if !panel && app.page != .Queue { return }
+    for item in c.hits {
+        if item.action is .QueueDrag(to) {
+            if (item.x >= c.w - c.rail) != panel || c.my < item.y || c.my >= item.y + item.h { continue }
+            move_queue(mut app, from, to)
+            return
+        }
+    }
+}
+
+priv fn context_track(app: App, action: Action) -> Option<u64> {
+    match action {
+        .Go(.Detail(n)) => .Some(n), .Scrub(n) => .Some(n), .Like(n) => .Some(n),
+        .TrackMenu(n) => .Some(n), .Select(n) => .Some(n), .Artist(n) => .Some(n),
+        .CopyLink(n) => .Some(n), .Repost(n) => .Some(n), .PlayNext(n) => .Some(n),
+        .QueueAdd(n) => .Some(n), .PickSet(n) => .Some(n), .Seek => .Some(current(app)),
+        .Jump(i) => if i < app.prefs.queue.len() { index_of(app, app.prefs.queue[i]) } else { .None },
+        .QueueDrag(i) => if i < app.prefs.queue.len() { index_of(app, app.prefs.queue[i]) } else { .None },
+        _ => .None
+    }
+}

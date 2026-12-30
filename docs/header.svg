@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1600" height="410" viewBox="0 0 1600 410" role="img" aria-labelledby="title">
+  <title id="title">BloodDrop</title>
+  <defs>
+    <radialGradient id="back" cx=".21" cy=".46" r=".84">
+      <stop stop-color="#660016"/><stop offset=".35" stop-color="#2a020d"/><stop offset=".74" stop-color="#11070b"/><stop offset="1" stop-color="#090709"/>
+    </radialGradient>
+    <linearGradient id="ink" x2=".24" y2="1">
+      <stop stop-color="#ff723e"/><stop offset=".43" stop-color="#ff2440"/><stop offset=".78" stop-color="#fb0037"/><stop offset="1" stop-color="#c1002b"/>
+    </linearGradient>
+    <radialGradient id="glass" cx=".34" cy=".31" r=".75">
+      <stop stop-color="#ff8166"/><stop offset=".34" stop-color="#ff2533"/><stop offset=".77" stop-color="#db0025"/><stop offset=".92" stop-color="#970320"/><stop offset="1" stop-color="#ff1e42"/>
+    </radialGradient>
+    <pattern id="grid" width="9" height="9" patternUnits="userSpaceOnUse">
+      <circle cx="3" cy="3" r="1" fill="#ff8672" opacity=".2"/>
+    </pattern>
+    <path id="disc" fill="none" stroke="#ff344d" d="M157 0a157 157 0 1 0 -314 0a157 157 0 1 0 314 0 M165 0a165 165 0 1 0 -330 0a165 165 0 1 0 330 0 M173 0a173 173 0 1 0 -346 0a173 173 0 1 0 346 0 M181 0a181 181 0 1 0 -362 0a181 181 0 1 0 362 0 M189 0a189 189 0 1 0 -378 0a189 189 0 1 0 378 0 M197 0a197 197 0 1 0 -394 0a197 197 0 1 0 394 0 M205 0a205 205 0 1 0 -410 0a205 205 0 1 0 410 0 M213 0a213 213 0 1 0 -426 0a213 213 0 1 0 426 0 M221 0a221 221 0 1 0 -442 0a221 221 0 1 0 442 0 M229 0a229 229 0 1 0 -458 0a229 229 0 1 0 458 0 M237 0a237 237 0 1 0 -474 0a237 237 0 1 0 474 0 M245 0a245 245 0 1 0 -490 0a245 245 0 1 0 490 0 M253 0a253 253 0 1 0 -506 0a253 253 0 1 0 506 0 M261 0a261 261 0 1 0 -522 0a261 261 0 1 0 522 0 M269 0a269 269 0 1 0 -538 0a269 269 0 1 0 538 0 M277 0a277 277 0 1 0 -554 0a277 277 0 1 0 554 0 M285 0a285 285 0 1 0 -570 0a285 285 0 1 0 570 0 M293 0a293 293 0 1 0 -586 0a293 293 0 1 0 586 0"/>
+    <path id="B" fill-rule="evenodd" d="M0 0H52Q93 0 93 37V53Q93 74 75 80Q96 86 96 111V132Q96 170 54 170H0ZM38 31V65H46Q56 65 56 55V41Q56 31 46 31ZM38 96V139H46Q57 139 57 129V106Q57 96 46 96Z"/>
+    <path id="L" fill-rule="evenodd" d="M0 0H39V136H79V170H0Z"/>
+    <path id="O" fill-rule="evenodd" d="M0 45Q0 -3 50 -3T100 45V125Q100 173 50 173T0 125ZM39 42V128Q39 140 50 140T61 128V42Q61 30 50 30T39 42Z"/>
+    <path id="D" fill-rule="evenodd" d="M0 0H48Q99 0 99 47V123Q99 170 48 170H0ZM39 32V138H46Q60 138 60 124V46Q60 32 46 32Z"/>
+    <path id="R" fill-rule="evenodd" d="M0 0H51Q96 0 96 41V65Q96 90 79 99L103 170H62L44 108H39V170H0ZM39 32V76H46Q58 76 58 64V44Q58 32 46 32Z"/>
+    <path id="P" fill-rule="evenodd" d="M0 0H52Q96 0 96 42V71Q96 114 51 114H39V170H0ZM39 32V82H46Q58 82 58 70V44Q58 32 46 32Z"/>
+    <g id="word" transform="translate(492 120) skewX(-8)">
+      <use xlink:href="#B" x="0" />
+      <use xlink:href="#L" x="105" />
+      <use xlink:href="#O" x="188" />
+      <use xlink:href="#O" x="298" />
+      <use xlink:href="#D" x="408" />
+      <use xlink:href="#D" x="522" fill="url(#ink)"/>
+      <use xlink:href="#R" x="631" fill="url(#ink)"/>
+      <use xlink:href="#O" x="740" fill="url(#ink)"/>
+      <use xlink:href="#P" x="850" fill="url(#ink)"/>
+    </g>
+  </defs>
+  <rect width="1600" height="410" rx="25" fill="url(#back)"/>
+  <rect width="1600" height="410" rx="25" fill="url(#grid)" opacity=".45"/>
+  <use xlink:href="#disc" transform="translate(303 205)" opacity=".17"/>
+  <use xlink:href="#disc" transform="translate(1667 205) scale(1.4)" opacity=".105"/>
+  <path stroke="#ff1941" stroke-width="5" stroke-linecap="round" d=" M10 201v8 M20 199v12 M30 195v20 M40 189v32 M50 176v58 M60 158v94 M70 137v136 M80 118v174 M90 110v190 M100 119v172 M110 141v128 M120 165v80 M130 183v44 M140 190v30 M150 191v28 M160 189v32 M170 188v34 M180 188v34 M190 189v32 M200 189v32 M210 189v32 M220 188v34 M230 187v36 M240 187v36 M250 190v30 M260 193v24 M270 196v18 M280 197v16 M290 195v20 M300 192v26 M310 189v32 M320 188v34 M330 188v34 M340 189v32 M350 190v30 M360 191v28 M370 193v24 M380 195v20 M390 198v14 M400 200v10 M410 201v8 M420 200v10                                                                                                        M1460 175v60 M1470 166v78 M1480 158v94 M1490 156v98 M1500 162v86 M1510 174v62 M1520 184v42 M1530 188v34 M1540 184v42 M1550 177v56 M1560 169v72 M1570 164v82 M1580 162v86 M1590 165v80 "/>
+  <g transform="translate(303,206)">
+    <circle r="145" fill="#14030a" stroke="#d20732" stroke-width="2"/>
+    <circle r="133" fill="none" stroke="#ff2348" opacity=".55" stroke-dasharray="1 6" stroke-width="5"/>
+    <path fill="url(#glass)" stroke="#ff314c" stroke-width="2" d="M0-117C-20-67-87-23-87 25C-87 134 87 134 87 25C87-23 20-67 0-117Z"/>
+    <path fill="#ffded6" opacity=".76" d="M-71 13Q-70-9-21-62Q-56-18-62 9Q-70 28-71 13Z"/>
+    <path fill="none" stroke="#fff9f5" stroke-linecap="round" stroke-width="12" d="M-48 15v22M-24-4v60M0-26V78M24 1v50M48 15v22"/>
+  </g>
+  <use xlink:href="#word" fill="#140209" y="9" stroke="#140209" stroke-width="12"/>
+  <use xlink:href="#word" fill="#fff6ec"/>
+</svg>

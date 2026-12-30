@@ -1,0 +1,134 @@
+namespace blooddrop
+
+// A playlist page often supplies full metadata for only the first few
+// tracks. Resolve the rest in batches, keeping the playlist's own order.
+priv fn read_set(mut app: App, k: u64, data: [u8]) -> bool {
+    let json = hydration(data)
+    let client = catalog_client(json) ?? ""
+    if !client.is_empty() { app.client = move client }
+    let root = std.json.Cursor.new(json)
+    while true {
+        let .Some(row) = root.next_elem() ?? .None else { break }
+        let .Ok(obj) = try row.field("data") else { continue }
+        let kind = obj.str_or("kind", "") ?? ""
+        if kind != "playlist" && kind != "system-playlist" { continue }
+        let .Some(card) = web_card(obj, app.home.cards[k].group) ?? .None else { continue }
+        if card.url != app.home.cards[k].url { continue }
+        let known = app.home.cards[k].source
+        if known > 0 && card.source != known { continue }
+        if (try obj.field("user")) is .Ok(owner) { app.browse.set_user = add_person(mut app, owner, false) }
+        app.browse.set_blurb = (obj.str_or("description", "") ?? "").trim()
+        app.browse.set_date = obj.str_or("created_at", "") ?? ""
+        card.image = app.home.cards[k].image
+        if card.system.is_empty() { card.system = app.home.cards[k].system.clone() }
+        if card.artwork.is_empty() { card.artwork = app.home.cards[k].artwork.clone() }
+        if card.ids.is_empty() && card.total > 0 { card.ids = app.home.cards[k].ids.clone() }
+        app.home.cards[k] = move card
+        let .Ok(tracks) = try obj.field("tracks") else { return true }
+        let rows = tracks.field("collection") ?? tracks
+        while true {
+            let .Some(song) = rows.next_elem() ?? .None else { break }
+            if (remote_track(song, false) ?? .None) is .Some(t) {
+                if app.home.cards[k].ids.contains(t.id) { let _ = catalog_song(mut app, t.clone()) }
+            }
+        }
+        return true
+    }
+    false
+}
+
+priv fn finish_set(mut app: App, slot: u64, data: [u8]) {
+    let k = app.browse.set
+    if k >= app.home.cards.len() || k != app.browse.route[slot].key { return }
+    if slot == SET_META {
+        let read = read_set(mut app, k, data)
+        app.browse.set_loaded = true
+        if !read && app.home.cards[k].ids.is_empty() { app.browse.set_failed = true; return }
+        for id in app.home.cards[k].ids {
+            if index_of(app, id).is_none() { app.browse.set_pending.push(id) }
+        }
+    } else {
+        let batch = web_tracks(data, 0) ?? []
+        if batch.is_empty() { app.browse.set_failed = true }
+        for t in move batch {
+            if app.home.cards[k].ids.contains(t.id) && app.browse.set_pending.contains(t.id) { let _ = catalog_song(mut app, move t) }
+        }
+        let pending: Vec<u64> = []
+        for i in app.browse.set_wait..app.browse.set_pending.len() { pending.push(app.browse.set_pending[i]) }
+        app.browse.set_pending = move pending
+        app.browse.set_wait = 0
+    }
+}
+
+priv fn load_set(mut app: App, k: u64) needs { Desktop } {
+    if app.browse.set != k {
+        app.browse.set = k
+        app.browse.set_loaded = false
+        app.browse.set_failed = false
+        app.browse.set_pending.clear()
+        app.browse.set_date = ""
+        app.browse.set_blurb = ""
+        app.browse.set_user = .None
+        app.browse.set_wait = 0
+        app.jobs[SET_TRACKS] = 0
+        app.jobs[SET_META] = 0
+    }
+    if app.browse.set_failed || app.jobs[SET_TRACKS] != 0 || app.jobs[SET_META] != 0 { return }
+    if !app.browse.set_loaded {
+        let link = app.home.cards[k].url.clone()
+        if !card_link(link) || !link.contains("/sets/") { app.browse.set_failed = true; return }
+        app.browse.route[SET_META] = Route { key: k }
+        read_public(mut app, SET_META, link)
+        if app.jobs[SET_META] == 0 { app.browse.set_failed = true }
+        return
+    }
+    if app.browse.set_pending.is_empty() { return }
+    if app.client.is_empty() {
+        if app.browse.client_failed { app.browse.set_failed = true }
+        else if app.jobs[PUBLIC_CLIENT] == 0 { read_public(mut app, PUBLIC_CLIENT, "https://soundcloud.com/") }
+        return
+    }
+    let ids = ""
+    let amount = std.num.min(40, app.browse.set_pending.len())
+    for i in 0..amount {
+        if i > 0 { ids.push(",") }
+        ids.push("${app.browse.set_pending[i]}")
+    }
+    let url = "https://api-v2.soundcloud.com/tracks?ids=$ids&client_id=${app.client}"
+    app.browse.set_wait = amount
+    app.browse.route[SET_TRACKS] = Route { key: k }
+    read_public(mut app, SET_TRACKS, url)
+    if app.jobs[SET_TRACKS] == 0 { app.browse.set_failed = true }
+}
+
+priv fn set_loading(app: App, k: u64) -> bool {
+    !app.offline && (app.browse.set != k || (!app.browse.set_failed && (!app.browse.set_loaded ||
+        app.jobs[SET_META] != 0 || app.jobs[SET_TRACKS] != 0 || !app.browse.set_pending.is_empty())))
+}
+
+// A shelf can have only IDs. Queue the play intent until display metadata
+// arrives, so pressing Play never silently starts in the middle of a mix.
+priv fn play_collection(mut app: App, page: Page, mixed: bool) needs { AudioHost } {
+    if page is .Discover(k) {
+        if set_loading(app, k) {
+            if app.page != page { go(mut app, page) }
+            app.browse.play_set = .Some(mixed)
+            app.scroll = 0
+            return
+        }
+    }
+    let list = visible_rows(app, page)
+    if first_playable(app, list) is .Some(n) {
+        let start = n
+        if mixed {
+            let available = list.filter { item => playable(app, item) }
+            let rng = std.rand.seeded(std.perf.now_ns())
+            start = available[rng.below(available.len())]
+        }
+        start_list(mut app, list, start)
+        if mixed { shuffle(mut app, std.perf.now_ns()) }
+    } else {
+        if app.page != page { go(mut app, page) }
+        app.error = if app.offline { "Connect to play this collection." } else { "No playable tracks were returned." }
+    }
+}

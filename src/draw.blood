@@ -1,0 +1,113 @@
+namespace blooddrop
+
+priv extern service Desktop {
+    fn artwork_offline(value: i32) = "bd_art_offline"
+    fn mix_id(@ptr url: [u16]) -> u64 = "bd_mix_id"
+    fn wash(x: i32, y: i32, w: i32, h: i32, r: i32, @ptr image: [u16]) -> i32 = "bd_wash"
+    fn measure(size: i32, weight: i32, @ptr value: [u16]) -> i32 = "bd_measure"
+    fn input(x: i32, y: i32, w: i32, h: i32, size: i32, caret: i32, select: i32, color: u32, @ptr value: [u16]) = "bd_input"
+    fn site_send(key: u64, owner: u64, @ptr payload: [u16], reading: i32) -> i32 = "bd_site_send"
+    fn site_status(key: u64, owner: u64, mut result: u64) -> i32 = "bd_site_status"
+    fn site_progress(key: u64, owner: u64) -> i32 = "bd_site_progress"
+    fn site_reuse(key: u64, owner: u64) -> i32 = "bd_site_reuse"
+    fn select_upload(profile: u64, owner: u64, @ptr mut name: [u16], cap: i32, mut size: u64) -> i32 = "bd_select_upload"
+    fn api_upload(profile: u64, owner: u64, @ptr title: [u16], @ptr genre: [u16], @ptr description: [u16], hidden: i32) -> i32 = "bd_api_upload"
+    fn upload_progress() -> i32 = "bd_upload_progress"
+    fn discard_upload() = "bd_discard_upload"
+    fn api_submit(op: i32, id: u64, data: [u8]) -> i32 = "bd_api_submit"
+    fn catalog_start(slot: i32, @ptr url: [u16]) -> u64 = "bd_catalog_start"
+    fn catalog_read(slot: i32, ticket: u64, mut data: [u8]) -> i32 = "bd_catalog_read"
+    fn days_ago(@ptr iso: [u16]) -> i32 = "bd_days_ago"
+    fn copy_link(@ptr url: [u16]) -> i32 = "bd_copy_link"
+    fn tint(@ptr path: [u16]) -> u32 = "bd_tint"
+    fn wave(x: i32, y: i32, w: i32, h: i32, split: i32, hover: i32, data: [u8]) = "bd_wave"
+    fn paragraph(x: i32, y: i32, w: i32, cap: i32, color: u32, @ptr value: [u16]) -> i32 = "bd_paragraph"
+    fn banner_end(x: i32, y: i32, w: i32, h: i32) = "bd_banner_end"
+    fn design(inks: [u32], adjust: [i32], @ptr font: [u16]) = "bd_design"
+    fn backdrop(side: i32, rail: i32) = "bd_backdrop"
+    fn color_pick(color: u32) -> u32 = "bd_color_pick"
+    fn font_pick(@ptr mut dest: [u16], cap: i32) -> i32 = "bd_font_pick"
+    fn theme_pick(@ptr mut dest: [u16], cap: i32, save: i32) -> i32 = "bd_theme_pick"
+    fn profile_key() -> u64 = "bd_new_profile"
+    fn web_open(key: u64, owner: u64, mode: i32, @ptr query: [u16]) -> i32 = "bd_web_open"
+    fn web_route(owner: u64, page: i32) -> i32 = "bd_web_route"
+    fn web_close() = "bd_web_close"
+    fn web_cancel() -> i32 = "bd_web_cancel"
+    fn web_pending() -> i32 = "bd_web_pending"
+    fn web_take(mut buf: [u8], mut key: u64, mut size: i32) -> i32 = "bd_web_take"
+    fn cloud_ready() -> i32 = "bd_cloud_ready"
+    fn fetch(kind: i32, @ptr query: [u16]) -> i32 = "bd_fetch"
+    fn response(mut data: [u8], mut size: i32) -> i32 = "bd_response"
+    fn open() -> i32 = "bd_open"
+    fn poll(mut a: i32, mut b: i32, mut w: i32, mut h: i32, wait: i32) -> i32 = "bd_next"
+    fn more_char(mut code: i32) -> i32 = "bd_more_char"
+    fn file(@ptr mut path: [u16], cap: i32) -> i32 = "bd_file"
+    fn action(id: i32) = "bd_action"
+    fn start() = "bd_begin"
+    fn player_begin(y: i32, glass: i32, progress_only: i32) -> i32 = "bd_player_begin"
+    fn player_save() = "bd_player_save"
+    fn player_end() = "bd_player_end"
+    fn present() = "bd_end"
+    fn clip(x: i32, y: i32, w: i32, h: i32) = "bd_clip"
+    fn box(x: i32, y: i32, w: i32, h: i32, radius: i32, color: u32) = "bd_rect"
+    fn shade(x: i32, y: i32, w: i32, h: i32, radius: i32, left: u32, right: u32) = "bd_fade"
+    fn drop(x: i32, y: i32, color: u32) = "bd_drop"
+    fn header(left: i32, top: i32, width: i32, back: i32, forward: i32) = "bd_header"
+    fn heart(x: i32, y: i32, size: i32, filled: i32, color: u32) = "bd_heart"
+    fn glass(x: i32, y: i32, w: i32, h: i32, radius: i32) = "bd_glass"
+    fn ring(x: i32, y: i32, d: i32, thickness: i32, color: u32) = "bd_ring"
+    fn square_from(x: i32, y: i32, size: i32, r: i32, sx: i32, sy: i32, edge: i32, @ptr path: [u16]) -> i32 = "bd_region"
+    fn glyph(x: i32, y: i32, size: i32, code: i32, color: u32) = "bd_icon"
+    fn tri(x: i32, y: i32, size: i32, dir: i32, color: u32) = "bd_triangle"
+    fn label(x: i32, y: i32, w: i32, h: i32, size: i32, face: i32, color: u32, align: i32, @ptr text: [u16]) = "bd_text"
+    fn picture(x: i32, y: i32, w: i32, h: i32, radius: i32, tile: i32, @ptr path: [u16]) -> i32 = "bd_image"
+}
+
+priv const BG: u32 = 0x7e000000
+priv const PANEL: u32 = 0x7e000001
+priv const HOVER: u32 = 0x7e000002
+priv const EDGE: u32 = 0x7e000003
+priv const WHITE: u32 = 0x7e000004
+priv const SOFT: u32 = 0x7e000005
+priv const MUTED: u32 = 0x7e000006
+priv const RED: u32 = 0x7e000007
+priv const SURFACE: u32 = 0x7e000008
+priv const SELECTED: u32 = 0x7e000009
+priv const CARD_LEFT: u32 = 0x7e00000a
+priv const CARD_RIGHT: u32 = 0x7e00000b
+priv const BORDER: u32 = 0x7e00000c
+priv const MENU: u32 = 0x7e00000d
+priv const BUTTON: u32 = 0x7e00000e
+priv const ON_BUTTON: u32 = 0x7e00000f
+priv const BUTTON_HOT: u32 = 0x7e000010
+priv const BAR: u32 = 0x7e000011
+priv const PLAY_RING: u32 = 0x7e000012
+priv const PLAY_ICON: u32 = 0x7e000013
+priv const TRACK_BASE: u32 = 0x7e000014
+priv const PROGRESS: u32 = 0x7e000015
+priv const LEVEL: u32 = 0x7e000016
+priv const WAVE_OFF: u32 = 0x7e000017
+priv const GLOW: u32 = 0x7e000018
+priv const INK: u32 = 0x7e000019
+priv const GLEAM: u32 = 0x7e00001a
+priv const ERROR_BG: u32 = 0x7e00001b
+priv const SIDEBAR: u32 = 0x7e00001c
+priv const RAIL: u32 = 0x7e00001d
+priv const LOGO: u32 = 0x7e00001e
+priv const HEART: u32 = 0x7e00001f
+
+priv fn text(x: i32, y: i32, w: i32, h: i32, size: i32, face: i32, color: u32, value: str) needs { Desktop } {
+    Desktop.label(x, y, w, h, size, face, color, 0, std.sys.utf8_to_utf16_nul(value))
+}
+
+priv fn center(x: i32, y: i32, w: i32, h: i32, size: i32, face: i32, color: u32, value: str) needs { Desktop } {
+    Desktop.label(x, y, w, h, size, face, color, 1, std.sys.utf8_to_utf16_nul(value))
+}
+
+priv fn right(x: i32, y: i32, w: i32, h: i32, size: i32, color: u32, value: str) needs { Desktop } {
+    Desktop.label(x, y, w, h, size, 0, color, 2, std.sys.utf8_to_utf16_nul(value))
+}
+
+priv fn image(x: i32, y: i32, w: i32, h: i32, radius: i32, tile: i32, path: str) -> bool needs { Desktop } {
+    Desktop.picture(x, y, w, h, radius, tile, std.sys.utf8_to_utf16_nul(path)) != 0
+}

@@ -1,0 +1,47 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="BloodDrop" Manufacturer="modpotato" Version="$(var.Version)"
+           UpgradeCode="87FDC01D-CE79-45E5-9A1B-FE34BA3916DF" Scope="perUser" InstallerVersion="500">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of BloodDrop is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="DropIcon.ico" SourceFile="packaging\BloodDrop.ico" />
+    <Property Id="ARPPRODUCTICON" Value="DropIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/modpotato/BloodDrop" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/modpotato/BloodDrop/issues" />
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="PreviousDirectory" Root="HKCU" Key="Software\BloodDrop\Installer"
+                      Name="Location" Type="raw" />
+    </Property>
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.Work)\license.rtf" />
+    <WixVariable Id="WixUIBannerBmp" Value="packaging\banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="packaging\dialog.bmp" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="Programs" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="BloodDrop">
+          <Directory Id="Assets" Name="assets" />
+          <Directory Id="Native" Name="native">
+            <Directory Id="WebView" Name="webview2" />
+          </Directory>
+          <Directory Id="Notices" Name="notices" />
+        </Directory>
+      </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenu" Guid="4244F54D-237E-46FB-B685-310C5C1D8E83">
+        <Shortcut Id="StartBloodDrop" Name="BloodDrop" Target="[INSTALLFOLDER]BloodDrop.exe"
+                  WorkingDirectory="INSTALLFOLDER" Icon="DropIcon.ico" />
+        <RegistryValue Root="HKCU" Key="Software\BloodDrop\Installer" Name="Location"
+                       Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+    <ComponentGroup Id="Files">
+      <?include payload.wxi ?>
+    </ComponentGroup>
+    <Feature Id="App" Title="BloodDrop" Level="1">
+      <ComponentGroupRef Id="Files" />
+      <ComponentRef Id="StartMenu" />
+    </Feature>
+  </Package>
+</Wix>

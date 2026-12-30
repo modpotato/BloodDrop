@@ -1,0 +1,265 @@
+namespace blooddrop
+
+// The developer API is opt-in. WinHTTP retains the token for one verified
+// operation and never passes it to Blood or to a web account.
+priv struct Cloud {
+    pending: i32 = 0
+    reading: i32 = 0
+    more: bool = false
+    buffer: Vec<u8> = []
+    requested: Page = .Home
+    query: str = ""
+    artist: str = ""
+    results: Vec<u64> = []
+    kind: i32 = 0
+}
+
+priv fn cloud_kind(page: Page) -> i32 {
+    match page { .Feed => 1, .Likes => 2, .History => 3, .Search => 4, _ => 0 }
+}
+
+priv fn cloud_title(kind: i32) -> str {
+    match kind { 1 => "Your feed", 2 => "SoundCloud likes", 3 => "SoundCloud history", _ => "SoundCloud results" }
+}
+
+priv fn public_link(url: str) -> bool {
+    if !url.starts_with("https://soundcloud.com/") { return false }
+    let parts = url.split("/")
+    if parts.len() != 5 || parts[3].is_empty() || parts[4].is_empty() { return false }
+    for i in 3..5u64 {
+        for c in parts[i].chars() {
+            if !(c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 45 || c == 95) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn artist_text(username: str, url: str) -> str {
+    let name = username.replace("⠀", "").replace("​", "").trim()
+    if (name.is_empty() || name == "SoundCloud") && public_link(url) {
+        let parts = url.split("/")
+        return "@${parts[3]}"
+    }
+    move name
+}
+
+priv fn remote_track(obj: std.json.Cursor, liked: bool) -> Option<Track> fails { std.json.Bad } {
+    if obj.str_or("kind", "track")? != "track" || obj.str_or("sharing", "public")? != "public" { return .None }
+    let urn = obj.str_or("urn", "")?
+    let prefix = "soundcloud:tracks:"
+    let id = if urn.starts_with(prefix) { std.num.parse_u64(urn[prefix.len()..urn.len()]) ?? 0 } else { obj.u64_or("id", 0)? }
+    let url = obj.str_or("permalink_url", "")?
+    if id == 0 || id >= LOCAL_BASE || !public_link(url) { return .None }
+    let user = obj.field("user")?
+    let name = artist_text(user.str_or("username", "") ?? "", url)
+    let title = obj.field("title")?.as_str()?
+    let image = artwork(obj)
+    let wave = obj.str_or("waveform_url", "") ?? ""
+    let stats = Stats { id, plays: obj.u64_or("playback_count", 0) ?? 0, likes: obj.u64_or("likes_count", 0) ?? 0,
+                        comments: obj.u64_or("comment_count", 0) ?? 0, reposts: obj.u64_or("reposts_count", 0) ?? 0 }
+    let counted = (try obj.field("playback_count")) is .Ok(_) || (try obj.field("likes_count")) is .Ok(_) ||
+                  (try obj.field("comment_count")) is .Ok(_) || (try obj.field("reposts_count")) is .Ok(_)
+    .Some(Track { id, title: move title, artist: move name, duration: obj.u64_or("duration", 0)?,
+                  url: move url, liked, cover: move image, stats: if counted { .Some(stats) } else { .None },
+                  wave_url: if wave_link(wave) { wave.clone() } else { "" },
+                  created: obj.str_or("created_at", "") ?? "", genre: obj.str_or("genre", "") ?? "",
+                  portrait: artwork(user), uploader: resource_id(user, "users") })
+}
+
+priv fn decode_results(data: [u8], kind: i32) -> Vec<Track> fails { std.json.Bad } {
+    web_tracks(data, kind)?
+}
+
+// Only refresh the developer account's supported collections automatically.
+// Failed reads stay idle until an explicit refresh.
+priv fn api_needed(app: App) -> i32 {
+    if !app.api || app.reconnect || app.web_key != 0 { return 0 }
+    let kind = cloud_kind(app.page)
+    if kind < 1 || kind > 3 { return 0 }
+    let i = kind.to_u64() + 20
+    if app.sync.loaded[i] || app.sync.failed[i] { 0 } else { kind }
+}
+
+priv fn api_page(mut app: App, kind: i32, move tracks: Vec<Track>, next: str, more: bool) {
+    let i = kind.to_u64() + 20
+    let cursor = if next.starts_with("https://api.soundcloud.com/me/") { cursor_param(next) } else { "" }
+    let end = next.is_empty()
+    let stalled = !end && (cursor.is_empty() || (more && cursor == app.sync.cursors[i]))
+    if kind == 2 && !more {
+        app.social.liked.clear()
+        app.social.unliked.clear()
+        app.home.ids_complete = false
+    }
+    sync_tracks(mut app, kind + 20, move tracks, more)
+    if kind == 2 && end {
+        let ids = app.home.likes.clone()
+        apply_ids(mut app, 31, move ids, true, false)
+    }
+    if stalled { app.error = "SoundCloud returned an invalid next page. Refresh to try again." }
+    app.sync.cursors[i] = if stalled { "" } else { move cursor }
+    app.sync.loaded[i] = true
+    app.sync.failed[i] = stalled
+}
+
+priv fn connect(mut app: App, kind: i32) needs { Desktop } {
+    if app.cloud.pending != 0 || app.social.op != 0 { return }
+    if kind < 1 || kind > 5 { return }
+    if kind == 4 { open_search(mut app); return }
+    if kind != 5 && !app.api {
+        if app.web_user == 0 { go(mut app, .Accounts); return }
+        web_open(mut app, kind)
+        return
+    }
+    api_read(mut app, kind, false)
+}
+
+priv fn api_read(mut app: App, kind: i32, more: bool) needs { Desktop } {
+    if app.cloud.pending != 0 || app.social.op != 0 { return }
+    if app.offline { app.error = "Go online to connect to SoundCloud."; return }
+    if kind != 5 {
+        if !app.api || app.web_user == 0 || app.profile == 0 || kind < 1 || kind > 3 { return }
+        let i = kind.to_u64() + 20
+        if more && app.sync.cursors[i].is_empty() { return }
+        app.sync.failed[i] = true
+    }
+    if Desktop.cloud_ready() == 0 {
+        if app.api { app.reconnect = true; app.api_verified = false }
+        go(mut app, .Accounts)
+        return
+    }
+    if Desktop.fetch(if kind == 5 { 5 } else { 6 }, std.sys.utf8_to_utf16_nul("")) == 0 {
+        app.error = "Check the SoundCloud token and try again."
+        return
+    }
+    app.cloud.more = more
+    app.cloud.reading = kind
+    app.cloud.requested = app.page
+    app.cloud.pending = if kind == 5 { 5 } else { 8 }
+    app.cloud.query = app.query.clone()
+    app.cloud.buffer = Vec.filled(2097152, 0)
+}
+
+priv fn api_login(mut app: App, data: [u8]) needs { Desktop, std.sys.Fs, AudioHost } {
+    let .Some(user) = identity(data) ?? .None else { app.error = "Unable to identify the API account."; return }
+    let key = Desktop.profile_key()
+    for a in app.accounts {
+        let path = profile_dir(a.key)
+        if (std.sys.Fs.exists("$path/api.txt") ?? false) && (std.sys.Fs.read_text("$path/web.txt") ?? "") == "${user.id}" {
+            key = a.key
+            break
+        }
+    }
+    if key == 0 || key == std.u64.MAX { app.error = "Could not reserve an account folder."; return }
+    if !(std.sys.Fs.exists(profile_dir(key)) ?? true) {
+        create_web_account(key, user) catch { std.sys.IoError { .. } => { app.error = "Could not create the API profile."; return } }
+        std.sys.write_text("${profile_dir(key)}/api.txt", "1") catch { std.sys.IoError { .. } => {
+            app.error = "Could not save the account type."
+            return
+        } }
+    }
+    activate(mut app, key)
+    if app.profile == key && app.web_user == user.id && app.api {
+        app.api_verified = true
+        app.reconnect = false
+        app.home.avatar = artwork(std.json.Cursor.new(data))
+        auto_sync(mut app)
+    }
+}
+
+priv fn api_change(mut app: App, kind: i32, code: i32, data: [u8]) needs { Desktop, std.sys.Fs } {
+    if kind == 6 {
+        let user = identity(data) ?? .None
+        let verified = if user is .Some(u) { u.id == app.social.owner } else { false }
+        app.api_verified = app.api && verified && app.profile == app.social.key && code == 200
+        if !app.api_verified {
+            let _ = Desktop.api_submit(0, 0, [])
+            change_complete(mut app, if code == 200 { 409 } else { code }, 0)
+            return
+        }
+        let body: Vec<u8> = if app.social.op == COMMENT { api_comment(app.social.sent) } else { [] }
+        let sent = if app.social.op == PUBLISH {
+            Desktop.api_upload(app.profile, app.web_user, std.sys.utf8_to_utf16_nul(app.upload.inputs[0].text.trim()),
+                std.sys.utf8_to_utf16_nul(app.upload.inputs[1].text.trim()), std.sys.utf8_to_utf16_nul(app.upload.inputs[2].text.trim()),
+                if app.upload.hidden { 1 } else { 0 })
+        } else { Desktop.api_submit(app.social.op, app.social.target, body) }
+        if sent == 0 {
+            change_complete(mut app, if app.social.op == PUBLISH { 415 } else { 599 }, 0)
+            return
+        }
+        app.cloud.buffer = Vec.filled(2097152, 0)
+        app.cloud.pending = 7
+    } else {
+        let cid = if app.social.op == COMMENT { comment_receipt(data, app.social.owner, app.social.target) }
+            else if app.social.op == PUBLISH { upload_receipt(data, app.web_user, app.upload.hidden) }
+            else { 0 }
+        if app.social.op == PUBLISH && code >= 200 && code < 300 && cid > 0 { Desktop.discard_upload() }
+        change_complete(mut app, if code < 0 { 598 } else { code }, cid)
+    }
+}
+
+priv fn finish_request(mut app: App) -> bool needs { Desktop, std.sys.Fs, AudioHost } {
+    let size: i32 = 0
+    let code = Desktop.response(mut app.cloud.buffer, mut size)
+    if code == 0 { return false }
+    let kind = app.cloud.pending
+    app.cloud.pending = 0
+    let bytes = std.mem.take(mut app.cloud.buffer)
+    if kind == 8 {
+        let user = identity(bytes[0..size.to_u64()]) ?? .None
+        let verified = if user is .Some(u) { u.id == app.web_user } else { false }
+        let read = app.cloud.reading
+        app.api_verified = app.api && verified && app.web_user != 0 && code == 200
+        if !app.api_verified || read < 1 || read > 3 {
+            let _ = Desktop.api_submit(0, 0, [])
+            app.reconnect = true
+            app.error = change_error(if code == 200 { 409 } else { code })
+            return true
+        }
+        let cursor = if app.cloud.more { app.sync.cursors[read.to_u64() + 20].clone() } else { "" }
+        if Desktop.api_submit(read + 20, app.web_user, std.bytes.of_str(cursor)) == 0 {
+            app.error = "Couldn’t start the library request."
+            return true
+        }
+        app.reconnect = false
+        app.cloud.buffer = Vec.filled(2097152, 0)
+        app.cloud.pending = read
+        return true
+    }
+    if kind == 6 || kind == 7 { api_change(mut app, kind, code, bytes[0..size.to_u64()]); return true }
+    if kind == 5 && code == 200 { api_login(mut app, bytes[0..size.to_u64()]); return true }
+    if kind == 4 && (app.page != app.cloud.requested || app.query != app.cloud.query) { return false }
+    if code != 200 {
+        if app.api && kind >= 1 && kind <= 3 && code == 401 { app.api_verified = false; app.reconnect = true }
+        if app.api && code == 429 { for i in 21..24u64 { app.sync.failed[i] = true } }
+        app.error = match code {
+            401 => "Token expired or invalid. Check your SoundCloud token.",
+            403 => "SoundCloud declined access. No changes made.",
+            429 => "SoundCloud rate limit reached. Try again later.",
+            _ => "Could not reach SoundCloud. Local tracks are available."
+        }
+        return true
+    }
+    let .Ok(tracks) = try decode_results(bytes[0..size.to_u64()], kind) else {
+        app.error = "SoundCloud returned an unreadable track list."
+        return true
+    }
+    if app.api && kind >= 1 && kind <= 3 {
+        let next = std.json.Cursor.new(bytes[0..size.to_u64()]).str_or("next_href", "") ?? ""
+        api_page(mut app, kind, move tracks, next, app.cloud.more)
+        seed_queue(mut app)
+        cache_web_library(app) catch { std.sys.IoError { .. } => { app.error = "Couldn’t save the library cache." } }
+        return true
+    }
+    app.cloud.results.clear()
+    app.cloud.kind = kind
+    for track in move tracks {
+        let n = index_of(app, track.id) ?? app.songs.len()
+        if n == app.songs.len() { app.songs.push(move track) }
+        else if kind == 2 { app.songs[n].liked = true }
+        if !app.cloud.results.contains(n) { app.cloud.results.push(n) }
+    }
+    go(mut app, .Cloud)
+    true
+}

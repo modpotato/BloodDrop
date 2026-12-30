@@ -1,0 +1,414 @@
+namespace blooddrop
+
+// Read topics are fixed in the account transport. Private pages stay in
+// memory and are discarded with this profile. No arbitrary path or header
+// ever crosses the transport boundary.
+priv const MIX_LIKES: i32 = 40
+priv const SET_REPOSTS: i32 = 41
+priv const MY_UPLOADS: i32 = 42
+priv const PRIVATE_DISCUSSION: i32 = 43
+priv const OWNER_STREAM: i32 = 44
+priv const LAST_TOPIC: i32 = OWNER_STREAM
+priv const TOPIC_COUNT: u64 = 45
+
+@derive(Copy)
+priv struct ArtistUpdate { person: u64, unread: bool }
+
+priv struct AccountSync {
+    lookup: LikeLookup = LikeLookup {}
+    jackets: Map<str, str> = Map.new()
+    updates: Vec<ArtistUpdate> = []
+    op: i32 = 0
+    target: u64 = 0
+    more: bool = false
+    identity_ok: bool = false
+    received: bool = false
+    loaded: Vec<bool> = Vec.filled(TOPIC_COUNT, false)
+    failed: Vec<bool> = Vec.filled(TOPIC_COUNT, false)
+    cursors: Vec<str> = Vec.filled(TOPIC_COUNT, "")
+    uploads: Vec<u64> = []
+    last_topic: i32 = 0
+    after_login: bool = false
+    resume_home: bool = false
+    received_ids: bool = false
+    messages: Vec<Conversation> = []
+    activity: Vec<Activity> = []
+    selected: Option<u64> = .None
+    owned: Vec<OwnPlaylist> = []
+    playlist: u64 = 0
+    playlist_tracks: Vec<u64> = []
+    input: bool = false
+    draft: Draft = Draft {}
+    sent: Draft = Draft {}
+    saved: Vec<Draft> = []
+    release: u64 = 0
+}
+
+@derive(std.Json)
+priv struct ReadPage {
+    owner: str, id: str, op: i32, client: str, cursor: str
+    creator: str = "", comments: Vec<str> = []
+    oldest: bool = false
+}
+
+priv fn read_account(mut app: App, topic: i32, more: bool) needs { Desktop } {
+    if topic < 20 || topic > LAST_TOPIC || app.social.op != 0 || app.cloud.pending != 0 { return }
+    if app.web_user == 0 || app.profile == 0 { go(mut app, .Accounts); return }
+    if app.offline { app.error = "Go online to refresh SoundCloud."; return }
+    if app.api {
+        if topic >= 21 && topic <= 23 { api_read(mut app, topic - 20, more) }
+        else { app.error = "Use web sign-in for this SoundCloud feature." }
+        return
+    }
+    let i = topic.to_u64()
+    let id = if topic == 29 {
+        let .Conversation(p) = app.page else { return }
+        app.browse.people[p].id
+    } else if topic == OWNER_STREAM {
+        if app.resolving != OWNER_STREAM || app.standby || !can_play_upload(app, current(app)) { return }
+        app.songs[current(app)].id
+    } else if topic == 37 { app.sync.playlist } else if topic == REACTIONS || topic == PRIVATE_DISCUSSION { app.detail.id } else { app.web_user }
+    if id == 0 || (topic == 29 && id == app.web_user) { return }
+    if app.sync.op == topic && app.sync.target == id { return }
+    let cursor = if more { app.sync.cursors[i].clone() } else { "" }
+    if more && cursor.is_empty() { return }
+    let task = ReadPage { op: topic, owner: "${app.web_user}", id: "$id", cursor: move cursor, client: app.client.clone() }
+    if topic == PRIVATE_DISCUSSION {
+        let .Detail(n) = app.page else { return }
+        if !private_song(app, n) || app.songs[n].id != id { return }
+        task.oldest = app.detail.requested_oldest
+    }
+    if topic == REACTIONS {
+        task.comments = reaction_batch(app)
+        if task.comments.is_empty() { return }
+        task.creator = "${app.detail.artist_id}"
+        app.detail.reaction_failed = true
+    }
+    let encoded = ""
+    std.url.encode_component(mut encoded, std.json.encode(task))
+    open_request(mut app, 15, "")
+    if app.web_mode != 15 || app.web_key != app.profile { app.sync.failed[i] = true; return }
+    if Desktop.site_send(app.profile, app.web_user, std.sys.utf8_to_utf16_nul(encoded), 1) == 0 {
+        app.error = "Couldn’t start account sync. Reconnect to SoundCloud."
+        app.sync.failed[i] = true
+        finish_web(mut app)
+        return
+    }
+    if !more && (topic == 20 || topic == 22 || topic == 31) && !(topic == 20 && app.sync.resume_home) {
+        app.social.liked.clear()
+        app.social.unliked.clear()
+    }
+    if topic == 20 { app.sync.resume_home = false }
+    app.sync.op = topic
+    app.sync.received_ids = false
+    app.sync.more = more
+    app.sync.target = id
+    app.sync.identity_ok = false
+    app.sync.received = false
+    app.sync.failed[i] = false
+    app.sync.release = 0
+    app.sync.last_topic = topic
+    app.stage = if topic == 20 { 6 } else if topic <= 23 { topic - 20 } else { topic }
+    app.due = std.perf.now_ns() + 36000000000
+}
+
+priv fn read_ids(data: [u8]) -> Vec<u64> fails { std.json.Bad } {
+    let root = std.json.Cursor.new(data)
+    let list = root.field("collection") ?? root
+    let ids: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    while ids.len() < 50000 {
+        let .Some(item) = list.next_elem()? else { break }
+        let id = item.as_u64()?
+        if id > 0 && id < LOCAL_BASE && seen.insert(id) { ids.push(id) }
+    }
+    move ids
+}
+
+priv fn join_order(first: Vec<u64>, rest: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    for id in first { if seen.insert(id) { out.push(id) } }
+    for id in rest { if seen.insert(id) { out.push(id) } }
+    move out
+}
+
+priv fn apply_ids(mut app: App, topic: i32, move ids: Vec<u64>, complete: bool, more: bool) {
+    if topic == 30 {
+        app.home.following_ids = if more { join_order(app.home.following_ids, ids) } else { move ids }
+    } else if topic == 32 {
+        app.home.reposts = if more { join_order(app.home.reposts, ids) } else { move ids }
+    } else if topic == 33 {
+        app.home.liked_sets = if more { join_order(app.home.liked_sets, ids) } else { move ids }
+    } else if topic == 31 {
+        if more { ids = join_order(app.home.liked_ids, ids) }
+        let updated: Vec<u64> = []
+        let active: Set<u64> = Set.new()
+        for id in app.social.liked { if active.insert(id) { updated.push(id) } }
+        for id in ids {
+            if !app.social.unliked.contains(id) && active.insert(id) { updated.push(id) }
+        }
+        for n in 0..app.songs.len() {
+            let id = app.songs[n].id
+            if id >= LOCAL_BASE { continue }
+            if active.contains(id) { app.songs[n].liked = true }
+            else if complete { app.songs[n].liked = false }
+        }
+        app.home.ids_complete = complete
+        if complete { app.home.likes_total = updated.len() }
+        app.home.liked_ids = move updated
+    }
+}
+
+priv fn sync_tracks(mut app: App, topic: i32, move batch: Vec<Track>, more: bool) {
+    let before = if more { match topic { 21 => app.home.feed.clone(), 22 => app.home.likes.clone(), _ => app.home.recent.clone() } }
+                 else { [] }
+    if topic == 21 && !more {
+        for n in 0..app.songs.len() { app.songs[n].feed = false }
+    }
+    if topic == 23 && !more {
+        for n in 0..app.songs.len() { app.songs[n].recent = false }
+    }
+    merge_web_tracks(mut app, move batch, topic - 20)
+    if topic == 22 && (!app.sync.received_ids || !app.home.ids_complete) {
+        app.home.liked_ids = join_order(app.home.liked_ids, app.home.likes)
+    }
+    if more {
+        if topic == 21 { app.home.feed = join_order(before, app.home.feed) }
+        if topic == 22 { app.home.likes = join_order(before, app.home.likes) }
+        if topic == 23 { app.home.recent = join_order(before, app.home.recent) }
+    }
+}
+
+priv fn session_cards(mut app: App, data: [u8], topic: i32) {
+    let root = std.json.Cursor.new(data)
+    let rows = root.field("collection") ?? root
+    let cards: Vec<Card> = []
+    if topic == 25 && !app.sync.more { app.sync.owned.clear() }
+    let group = match topic { 24 => "saved", 26 => "following", 35 => "suggested", _ => "own" }
+    while true {
+        let .Some(entry) = rows.next_elem() ?? .None else { break }
+        let obj = if topic == 24 { entry.field("playlist") ?? entry } else { entry.field("user") ?? entry }
+        let item = if topic == 25 || topic == 34 { entry } else { obj }
+        if topic == 26 || topic == 35 { let _ = add_person(mut app, item, false) }
+        if topic == 25 { remember_playlist(mut app, item) }
+        if (web_card(item, group) ?? .None) is .Some(card) { cards.push(move card) }
+    }
+    if !app.sync.more {
+        for k in 0..app.home.cards.len() {
+            if app.home.cards[k].group == group && (topic != 34 || app.home.cards[k].album) &&
+                (topic != 25 || !app.home.cards[k].album) {
+                let old = app.home.cards[k].url.clone()
+                if !(for item in cards { if item.url == old { break true } } else { false }) { app.home.cards[k].group = "catalog" }
+            }
+        }
+    }
+    merge_cards(mut app.home, move cards)
+}
+
+priv fn accept_session(mut app: App, topic: i32, data: [u8]) -> bool {
+    if app.sync.op == 0 || app.profile == 0 || app.web_key != app.profile || app.web_user == 0 { return false }
+    let root = std.json.Cursor.new(data)
+    if topic == 20 {
+        let .Some(user) = identity(data) ?? .None else { return false }
+        if user.id != app.web_user { app.sync.identity_ok = false; app.reconnect = true; return false }
+        app.sync.identity_ok = true
+        app.reconnect = false
+        app.home.handle = user.handle.clone()
+        app.home.avatar = artwork(root)
+        // An unrelated request can observe a stale /me count just after a heart.
+        if !app.home.ids_complete || app.sync.op == 20 || app.sync.op == 22 {
+            app.home.likes_total = root.u64_or("likes_count", app.home.likes_total) ?? app.home.likes_total
+        }
+        app.user = user.name.clone()
+        let _ = add_person(mut app, root, false)
+        return true
+    }
+    if !app.sync.identity_ok || topic < 21 || topic > LAST_TOPIC { return false }
+    if topic == REACTIONS {
+        if !receive_reactions(mut app, root) { return false }
+        app.sync.received = true
+        app.detail.reaction_failed = false
+        return true
+    }
+    let refresh_ids = app.sync.op == 22 && topic == 31 && !app.sync.more
+    if app.sync.op != topic && !refresh_ids && (app.sync.op != 20 || topic == 37 || topic >= MY_UPLOADS || (topic >= 27 && topic <= 29)) { return false }
+    let i = topic.to_u64()
+    let more = app.sync.more && app.sync.op == topic
+    let raw = root.str_or("cursor", "") ?? ""
+    let cursor = continuation("https://api-v2.soundcloud.com/data?$raw")
+    let .Ok(_) = try root.field("collection") else { return false }
+    if topic == PRIVATE_DISCUSSION || topic == OWNER_STREAM { return false }
+    if topic == MY_UPLOADS {
+        if !receive_uploads(mut app, root, more) { return false }
+    } else if topic == MIX_LIKES {
+        let .Ok(items) = try read_mix_likes(root) else { return false }
+        app.home.liked_mixes = move items
+    } else if topic == SET_REPOSTS {
+        let .Ok(ids) = try read_ids(data) else { return false }
+        app.home.reposted_sets = move ids
+    } else if topic == 38 {
+        let .Ok(rows) = try root.field("collection") else { return false }
+        let artists: Vec<ArtistUpdate> = []
+        let seen: Set<u64> = Set.new()
+        while artists.len() < 200 {
+            let .Some(row) = rows.next_elem() ?? .None else { break }
+            let .Ok(user) = try row.field("user") else { continue }
+            let .Some(person) = add_person(mut app, user, false) else { continue }
+            if app.browse.people[person].id == app.web_user || !seen.insert(person) { continue }
+            artists.push(ArtistUpdate { person, unread: !(row.bool_or("has_read", true) ?? true) })
+        }
+        app.sync.updates = move artists
+    } else if topic >= 30 && topic <= 33 {
+        let .Ok(ids) = try read_ids(data) else { return false }
+        apply_ids(mut app, topic, move ids, cursor.is_empty(), more)
+        if topic == 31 { app.sync.received_ids = true }
+    } else if topic >= 21 && topic <= 23 {
+        let .Ok(list) = try web_tracks(data, topic - 20) else { return false }
+        sync_tracks(mut app, topic, move list, more)
+    } else if topic == 37 {
+        if app.sync.target != app.sync.playlist { return false }
+        let .Ok(list) = try web_tracks(data, 0) else { return false }
+        if !more { app.sync.playlist_tracks.clear() }
+        for item in move list {
+            let n = catalog_song(mut app, move item)
+            if !app.sync.playlist_tracks.contains(n) { app.sync.playlist_tracks.push(n) }
+        }
+    } else if topic == 36 {
+        let cards = web_cards(data, 6) ?? []
+        if !cards.is_empty() {
+            app.sync.jackets = mix_jackets(root)
+            app.browse.featured = true
+            app.browse.picks_failed = false
+            app.jobs[PICKS] = 0
+            merge_cards(mut app.home, move cards)
+        }
+        let songs = web_tracks(data, 6) ?? []
+        for t in move songs { let _ = catalog_song(mut app, move t) }
+    } else if topic >= 27 && topic <= 29 {
+        if !private_page(mut app, topic, data, more) { return false }
+    } else { session_cards(mut app, data, topic) }
+    app.sync.loaded[i] = true
+    app.sync.failed[i] = false
+    app.sync.cursors[i] = if more && cursor == app.sync.cursors[i] { "" } else { move cursor }
+    if topic == 22 || topic == 31 { prepare_likes(mut app) }
+    if !refresh_ids { app.sync.received = true }
+    true
+}
+
+priv fn receive_account(mut app: App, topic: i32, data: [u8]) needs { AudioHost, Desktop } {
+    if topic == OWNER_STREAM {
+        let url = owner_stream_url(app, data)
+        if !url.is_empty() {
+            app.sync.received = true
+            play_stream(mut app, url)
+        }
+        return
+    }
+    if topic == PRIVATE_DISCUSSION {
+        receive_private_comments(mut app, data)
+        return
+    }
+    if !accept_session(mut app, topic, data) { return }
+    if topic == 22 || topic == 21 || topic == 23 { seed_queue(mut app) }
+    if topic == 36 {
+        for i in 0..app.home.cards.len() {
+            let .Some(source) = app.sync.jackets.get_cloned(app.home.cards[i].artwork) else { continue }
+            app.home.cards[i].jacket = Desktop.mix_id(std.sys.utf8_to_utf16_nul(source))
+        }
+    }
+}
+
+priv fn needed_topic(app: App) -> i32 {
+    match app.page {
+        .OwnSet(_) => 37, .PickSet(_) => 25,
+        .Notifications => 27, .Messages | .Share(_) => 28, .Conversation(_) => 29, .Following => 26, .Suggested => 35,
+        .Albums => if !app.sync.loaded[24] && !app.sync.failed[24] { 24 } else { 34 },
+        .Playlists => if !app.sync.loaded[24] && !app.sync.failed[24] { 24 } else { 25 },
+        .Feed => 21, .Likes => 22, .History => 23,
+        .Upload => if app.upload.name.is_empty() || app.upload.published > 0 { MY_UPLOADS } else { 0 },
+        .Detail(n) => if private_song(app, n) && app.detail.commentable && !app.detail.discussion { PRIVATE_DISCUSSION } else { 0 },
+        _ => 0
+    }
+}
+
+priv fn sync_tick(mut app: App, now: u64) -> bool needs { AudioHost, Desktop, std.sys.Fs } {
+    if app.offline || app.web_user == 0 || app.social.op != 0 || app.cloud.pending != 0 { return false }
+    if app.api {
+        let kind = api_needed(app)
+        if kind == 0 { return false }
+        api_read(mut app, kind, false)
+        return true
+    }
+    let topic = app.sync.op
+    if topic == 0 {
+        if app.web_key != 0 && app.web_mode != 15 { return false }
+        if app.resolving == OWNER_STREAM {
+            read_account(mut app, OWNER_STREAM, false)
+            if app.sync.op != OWNER_STREAM { stream_error(mut app, "Reconnect to play your private upload.") }
+            return true
+        }
+        if app.sync.resume_home && !app.reconnect {
+            read_account(mut app, 20, false)
+            app.sync.resume_home = false
+            return true
+        }
+        let needed = needed_topic(app)
+        if needed != 0 && !app.reconnect && !app.sync.loaded[needed.to_u64()] && !app.sync.failed[needed.to_u64()] {
+            read_account(mut app, needed, false)
+            return true
+        }
+        if app.detail.need_reactions && !app.detail.reaction_failed && !app.sync.failed[39] && !reaction_batch(app).is_empty() {
+            read_account(mut app, REACTIONS, false)
+            return true
+        }
+        if app.sync.release > 0 && now >= app.sync.release && app.web_mode == 15 && app.web_key != 0 {
+            app.sync.release = 0
+            finish_web(mut app)
+        }
+        return false
+    }
+    if Desktop.web_pending() != 0 { return false }
+    let result: u64 = 0
+    let code = Desktop.site_status(app.profile, app.web_user, mut result)
+    if code == 0 && now < app.due { return false }
+    let good = code == 200 && app.sync.identity_ok && app.sync.received
+    app.due = 0
+    app.sync.op = 0
+    app.sync.release = now + 90000000000
+    if topic == OWNER_STREAM {
+        if code == 401 || code == 409 { app.reconnect = true }
+        if code == 0 || code == 598 || code == 599 { finish_web(mut app) }
+        if !good && app.resolving == OWNER_STREAM && !app.standby && app.songs[current(app)].id == app.sync.target {
+            let message = if code == 403 || code == 424 || code == 200 { "No supported stream is available for this upload." }
+                else { change_error(code) }
+            stream_error(mut app, message)
+        }
+        return true
+    }
+    if (topic == REACTIONS || topic == PRIVATE_DISCUSSION) && app.sync.target != app.detail.id &&
+        code != 401 && code != 409 && code != 429 {
+        // Leaving one discussion must not mark the next one unavailable.
+        if code == 0 || code == 598 || code == 599 { finish_web(mut app) }
+        return true
+    }
+    if !good {
+        if topic != REACTIONS { app.sync.failed[topic.to_u64()] = true }
+        else if app.sync.target == app.detail.id { app.detail.reaction_failed = true }
+        if code == 401 || code == 409 { app.reconnect = true }
+        if code == 429 {
+            app.sync.resume_home = false
+            for i in 20..app.sync.failed.len() { app.sync.failed[i] = true }
+        }
+        if topic != REACTIONS || code == 401 || code == 409 || code == 429 {
+            let message = change_error(code)
+            app.error = if code == 200 { "The account response didn’t match the selected profile." } else { message }
+        }
+        if code == 0 || code == 598 || code == 599 { finish_web(mut app) }
+    }
+    if good && (app.page == .Likes || app.page == .Home) { load_likes(mut app) }
+    if app.sync.identity_ok && app.sync.received && topic < MY_UPLOADS && topic != REACTIONS && topic != 37 && !(topic >= 27 && topic <= 29) {
+        cache_web_library(app) catch { std.sys.IoError { .. } => { app.error = "Couldn’t update the library cache." } }
+    }
+    true
+}

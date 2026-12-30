@@ -1,0 +1,184 @@
+namespace blooddrop
+
+test "the drop and wordmark both open Home without losing navigation history" {
+    let sides: Vec<i32> = [178, 188, 202, 260]
+    for side in sides {
+        let c = Canvas { side, clip_end: 900, mx: 37, my: 22 }
+        assert brand_link(mut c)
+        assert target(c).action == .Go(.Home)
+        c.mx = 119
+        c.my = 33
+        assert target(c).action == .Go(.Home)
+        c.mx = side + 21
+        c.my = 17
+        assert target(c).action == .None
+        c.mx = 59
+        c.my = 61
+        assert target(c).action == .None
+    }
+    let app = App { page: .Feed, scroll: 460, menu: 1 }
+    if brand_bounds(202).action is .Go(page) { go(mut app, page) }
+    assert app.page == .Home && app.scroll == 0 && app.menu == 0
+    app.scroll = 51
+    go(mut app, .Home)
+    assert app.scroll == 0 && app.back.len() == 1
+    back_page(mut app)
+    assert app.page == .Feed && app.scroll == 460
+}
+
+test "only public SoundCloud track permalinks are accepted" {
+    assert public_link("https://soundcloud.com/Artist_123/new-track")
+    assert !public_link("https://soundcloud.com/artist/track?key=private")
+    assert !public_link("https://soundcloud.com/artist/track/s-secret")
+    assert !public_link("https://soundcloud.com.invalid/a/b")
+    assert !public_link("https://soundcloud.com/../b")
+    assert !public_link("https://soundcloud.com//track")
+}
+
+test "metadata reads handle track URNs, legacy ids, and private entries" {
+    let data = r#"[{"urn":"soundcloud:tracks:42","user":{"username":"Alice"},"title":"One","permalink_url":"https://soundcloud.com/alice/one"},{"id":19,"user":{"username":"Bob"},"title":"Two","permalink_url":"https://soundcloud.com/bob/two"},{"id":93,"sharing":"private","title":"Hidden","user":{},"permalink_url":"https://soundcloud.com/bob/private"}]"#
+    let items = decode_results(std.bytes.of_str(data), 2)?
+    assert items.len() == 2
+    assert items[0].id == 42 && items[0].liked && items[0].path.is_empty()
+    assert items[1].id == 19 && items[1].artist == "Bob"
+}
+
+test "feed responses unwrap origins and skip playlists" {
+    let data = r#"{"collection":[{"origin":{"kind":"playlist"}},{"origin":{"id":33,"duration":48000,"title":"Three","user":{"username":"Artist"},"permalink_url":"https://soundcloud.com/artist/three"}}]}"#
+    let items = decode_results(std.bytes.of_str(data), 1)?
+    assert items.len() == 1
+    assert items[0].id == 33 && items[0].duration == 48000 && !items[0].liked
+}
+
+test "local likes and playback history overlay the snapshot without duplicate entries" {
+    let app = App { songs: [
+        Track { id: 1, artist: "Artist", title: "A", liked: true, recent: true },
+        Track { id: 2, artist: "Artist", title: "B", path: "B.wav" }
+    ], prefs: Session { queue: [2], history: [1, 2] } }
+    toggle_like(mut app, 0)
+    toggle_like(mut app, 1)
+    assert !has_like(app, 0) && has_like(app, 1)
+    toggle_like(mut app, 0)
+    toggle_like(mut app, 1)
+    assert has_like(app, 0) && !has_like(app, 1)
+    assert app.prefs.likes.is_empty() && app.prefs.unlikes.is_empty()
+    record_history(mut app)
+    record_history(mut app)
+    let history = rows(app, .History)
+    assert history.len() == 2 && history[0] == 1 && history[1] == 0
+    assert first_playable(app, history) == .Some(1)
+    assert first_playable(app, [0]).is_none()
+    enqueue(mut app, 0)
+    enqueue(mut app, 1)
+    assert app.prefs.queue.len() == 1
+}
+
+test "shuffle preserves the active track and restores the original order" (seed: u64) {
+    let app = App { prefs: Session { queue: [1, 2, 3, 4, 5], cursor: 3 } }
+    shuffle(mut app, seed)
+    assert app.prefs.cursor == 0 && app.prefs.queue[0] == 4
+    app.prefs.cursor = 2
+    let active = app.prefs.queue[2]
+    shuffle(mut app, seed)
+    assert app.original.is_empty()
+    assert app.prefs.queue[app.prefs.cursor] == active
+    for i in 0..5u64 { assert app.prefs.queue[i] == i + 1 }
+}
+
+test "artist insights count distinct SoundCloud history entries" {
+    let app = App { songs: [
+        Track { id: 1, artist: "Alice", title: "First", recent: true },
+        Track { id: 2, artist: "Bob", title: "Second", recent: true },
+        Track { id: 3, artist: "Bob", title: "Third", recent: true },
+        Track { id: FILE_BASE, artist: "Local audio", title: "Fourth" }
+    ], prefs: Session { history: [FILE_BASE, 2] } }
+    let counts = artist_counts(app)
+    assert counts.len() == 2 && counts[0].count == 2 && counts[1].count == 1
+    assert app.songs[counts[0].song].artist == "Bob"
+}
+
+test "snapshot queues, theme, and likes survive switching profiles" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".local/accounts/7/library")?
+        std.sys.write_text(".local/accounts/7/account.txt", "Sample")?
+        let data = r#"{"name":"Sample","tracks":[{"id":21,"title":"A","artist":"B","duration":90000,"url":"","art":false,"liked":false,"recent":true,"feed":false}]}"#
+        std.sys.write_text(".local/accounts/7/library/index.json", data)?
+        std.sys.write_text(".local/accounts/7/library/21.mp3", "test only")?
+        let app = restore_profile(7)
+        assert app.prefs.queue.len() == 1 && app.prefs.queue[0] == 21
+        app.prefs.position = 3210
+        app.wave = true
+        app.glass = false
+        toggle_like(mut app, 0)
+        save(app)?
+        let loaded = restore()
+        assert loaded.accounts.len() == 2 && loaded.profile == 7
+        assert loaded.wave && !loaded.glass && loaded.prefs.position == 3210
+        assert has_like(loaded, 0)
+        let other = restore_profile(0)
+        assert other.prefs.likes.is_empty() && other.prefs.position == 0
+        assert other.prefs.queue[0] == LOCAL_BASE
+        std.sys.Fs.remove(".local/accounts/7/library/21.mp3")?
+        let missing = restore()
+        assert missing.prefs.queue[0] == LOCAL_BASE && missing.prefs.position == 0
+    }
+}
+
+test "a new profile has an empty player and the first queued song replaces the idle slot" {
+    provide { std.sys.MemFs } {
+        let app = restore_profile(0)
+        assert app.standby && rows(app, .Queue).is_empty()
+        assert rows(app, .Search).is_empty() && rows(app, .Library).is_empty() && rows(app, .Files).is_empty()
+        save(app)?
+        let loaded = restore_profile(0)
+        assert loaded.standby
+        let track = Track { id: 51, title: "First", artist: "Artist", duration: 19000, url: "https://soundcloud.com/artist/first" }
+        let n = catalog_song(mut loaded, move track)
+        enqueue(mut loaded, n)
+        assert !loaded.standby && loaded.prefs.queue.len() == 1 && current(loaded) == n
+        assert loaded.length == 19000 && !loaded.playing
+        save(loaded)?
+        let restored = restore_profile(0)
+        assert !restored.standby && restored.songs[current(restored)].id == 51
+    }
+}
+
+test "filter only the active collection, keeping playback order and library totals independent" {
+    provide { std.sys.MemFs } {
+        let app = fake_account()?
+        app.songs.push(Track { id: 89, title: "Rain", artist: "Night", duration: 20000 })
+        app.songs[index_of(app, 87) ?? 0].transient = false
+        go(mut app, .Library)
+        let all = rows(app, .Library)
+        assert all.len() == 2
+        app.browse.filter.text = "  NigHT "
+        let matches = visible_rows(app, .Library)
+        assert matches.len() == 1 && app.songs[matches[0]].title == "Rain"
+        assert rows(app, .Library).len() == 2
+        go(mut app, .Detail(matches[0]))
+        assert visible_rows(app, .Library).len() == 2
+        back_page(mut app)
+        assert visible_rows(app, .Library).len() == 1
+        go(mut app, .Likes)
+        assert app.browse.filter.text.is_empty() && !app.browse.filtering
+    }
+}
+
+test "links copied with a time and shared through SoundCloud open as their canonical track" {
+    let link = "https://soundcloud.com/user/track"
+    assert search_link(" $link#t=1:30 ") == link
+    assert search_link("$link/?si=secret#t=1:30") == link
+    assert !public_link(search_link("https://example.com/user/track"))
+}
+
+test "saved references to the removed sample tracks are dropped" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all(".local")?
+        let old = Session { queue: [LOCAL_BASE + 2], history: [LOCAL_BASE], likes: [LOCAL_BASE, 7], position: 900 }
+        std.sys.write_text(".local/session.json", std.json.encode(old))?
+        let app = restore_profile(0)
+        assert app.standby && app.prefs.position == 0
+        assert app.prefs.history.is_empty() && rows(app, .History).is_empty()
+        assert app.prefs.likes.len() == 1 && app.prefs.likes[0] == 7
+    }
+}

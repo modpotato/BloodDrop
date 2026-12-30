@@ -1,0 +1,61 @@
+namespace blooddrop
+
+test "audio paths reject quotes, commands, and URLs" {
+    assert audio_local_path("C:\\Local audio\\Mélodie 🎧.mp3")
+    assert !audio_local_path("")
+    assert !audio_local_path("track\" wait")
+    assert !audio_local_path("track\nstop all")
+    assert !audio_local_path("https://example.com/test.wav")
+    assert !audio_local_path("\\\\server\\share\\test.wav")
+}
+
+// Two seconds of mono, 8 kHz, 16-bit PCM. No user audio or network needed.
+priv fn silent_wav() -> Vec<u8> {
+    let wav = std.bytes.Bytes.new()
+    wav.push_str("RIFF")
+    wav.push_u32_le(32036)
+    wav.push_str("WAVEfmt ")
+    wav.push_u32_le(16)
+    wav.push_u16_le(1)
+    wav.push_u16_le(1)
+    wav.push_u32_le(8000)
+    wav.push_u32_le(16000)
+    wav.push_u16_le(2)
+    wav.push_u16_le(16)
+    wav.push_str("data")
+    wav.push_u32_le(32000)
+    let samples: Vec<u8> = Vec.filled(32000, 0)
+    wav.push_bytes(samples)
+    std.bytes.Bytes.into_vec(move wav)
+}
+
+@target(os: "windows")
+@tag("audio-device")
+test "audio plays a WAV, pauses, seeks and detects completion" {
+    provide { std.sys.Host, AudioHost } {
+        let tmp = std.r#test.TempDir.with_prefix("blooddrop")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = tmp.join("Silence 🎧.wav")?
+        std.sys.Fs.write(path, silent_wav())?
+        let duration = audio_open(path)
+        defer audio_stop()
+        assert duration == 2000
+        assert !audio_ended()
+        assert audio_volume(20)
+        assert audio_play()
+        assert audio_pause()
+        assert audio_seek(500)
+        assert audio_position() == 500
+        assert !audio_ended()
+        assert audio_play()
+        assert audio_seek(1900)
+        assert audio_command("play bdaudio from 1900 wait").is_some()
+        assert audio_ended()
+        assert audio_play()
+        assert audio_position() < duration
+        assert audio_seek(std.u64.MAX)
+        assert audio_ended()
+        audio_stop()
+        assert !audio_play()
+    }
+}

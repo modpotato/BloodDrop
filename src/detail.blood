@@ -1,0 +1,441 @@
+namespace blooddrop
+
+priv fn song_stats(app: App, n: u64) -> Option<Stats> {
+    if app.songs[n].stats.is_some() { return app.songs[n].stats }
+    for stat in app.home.stats { if stat.id == app.songs[n].id { return .Some(stat) } }
+    .None
+}
+
+priv fn track_button(mut c: Canvas, x: i32, y: i32, w: i32, glyph: i32, title: str, active: bool, action: Action) needs { Desktop } {
+    let over = hit(mut c, x, y, w, 31, action)
+    Desktop.shade(x, y, w, 31, 6, if over { HOVER } else { 0xd4141016 }, if over { HOVER } else { 0xd4141016 })
+    let color = if active { RED } else { 0xffffff }
+    Desktop.glyph(x + 17, y + 16, 15, glyph, color)
+    text(x + 31, y, w - 35, 31, 12, 1, color, title)
+}
+
+priv fn portrait(x: i32, y: i32, d: i32, url: str) needs { Desktop } {
+    if url.is_empty() || !image(x, y, d, d, d / 2, -1, url) {
+        Desktop.box(x, y, d, d, d / 2, SELECTED)
+        Desktop.glyph(x + d / 2, y + d / 2, d / 2, I_USER, SOFT)
+    }
+}
+
+priv fn track_height(w: i32) -> i32 { std.num.clamp(w / 5 + 56, 249, 321) }
+
+// Playback normally repaints only the floating transport. Refresh the
+// visible wave strip when its playhead moves, leaving everything else intact.
+priv fn update_banner(mut c: Canvas, app: App, n: u64, previous: u64, hover: bool) needs { Desktop } {
+    if !hover && current(app) != n { return }
+    let pad = if c.w < 1200 { 18 } else { 24 }
+    let x = c.side + pad
+    let w = c.w - x - pad - c.rail
+    let h = track_height(w)
+    let y = 42 - app.scroll
+    let top = std.num.max(32, y + h - 158)
+    let bottom = std.num.min(c.bottom, y + h - 53)
+    if bottom <= top { return }
+    let length = std.num.max(1, app.length)
+    let width = (w - h - 72).to_u64()
+    if !hover && previous / 1000 == app.prefs.position / 1000 && previous * width / length == app.prefs.position * width / length { return }
+    Desktop.clip(x + 16, top, w - h - 16, bottom - top)
+    banner(mut c, app, n, x, y, w)
+    Desktop.clip(0, 0, 0, 0)
+    Desktop.banner_end(x + 16, top, w - h - 16, bottom - top)
+}
+
+priv fn song_wave(mut c: Canvas, app: App, n: u64, x: i32, y: i32, w: i32) needs { Desktop } {
+    let t = app.songs[n]
+    let length = std.num.max(1, if current(app) == n && app.length > 0 { app.length } else { t.duration })
+    let elapsed = if current(app) == n { std.num.min(length, app.prefs.position) } else { 0 }
+    let bars = w - 52
+    let progress = (elapsed * bars.to_u64() / length).to_i32()
+    let hover = if private_song(app, n) && !playable(app, n) && !app.offline && app.detail.commentable {
+        hit(mut c, x, y - 68, bars, 100, .Mark(n))
+    } else { playable(app, n) && hit(mut c, x, y - 68, bars, 100, .Scrub(n)) }
+    let pointer = if hover { std.num.clamp(c.mx - x, 0, bars) } else { -1 }
+    if !app.detail.peaks.is_empty() {
+        Desktop.wave(x, y, bars, 62, progress, pointer, app.detail.peaks)
+    } else if (app.offline || !can_stream(t)) && !t.peaks.is_empty() {
+        Desktop.wave(x, y, bars, 62, progress, pointer, t.peaks)
+    } else {
+        Desktop.shade(x, y - 2, bars, 4, 2, 0x64ffffff, 0x64ffffff)
+        Desktop.box(x, y - 2, progress, 4, 2, RED)
+    }
+    if hover { Desktop.box(x + pointer, y - 65, 1, 95, 0, 0xffffff) }
+    let shown = if hover { length * pointer.to_u64() / bars.to_u64() } else { elapsed }
+    right(x + bars, y - 24, 52, 20, 12, 0xffffff, time_label(shown))
+    right(x + bars, y + 2, 52, 20, 12, 0xffffff, time_label(length))
+    let can_write = !app.offline && (can_stream(t) || private_song(app, n)) && app.detail.details && app.detail.commentable && app.social.op != COMMENT
+    let writing = can_write && hit(mut c, x, y + 3, bars, 29, .Mark(n))
+    if can_write && app.social.draft.track == t.id && app.social.draft.time >= 0 && app.social.editor {
+        let point = std.num.min(length, app.social.draft.time.to_u64())
+        let px = x + std.num.clamp((point * bars.to_u64() / length).to_i32(), 10, bars - 10)
+        Desktop.box(px - 10, y + 6, 20, 20, 10, BUTTON)
+        Desktop.glyph(px, y + 16, 13, I_COMMENT, ON_BUTTON)
+    }
+    let marker: Option<u64> = .None
+    for i in 0..app.detail.comments.len() {
+        let item = app.detail.comments[i]
+        let .Some(at) = item.at else { continue }
+        if same_thread(i, app.detail.comments) { continue }
+        let left = x + std.num.clamp((std.num.min(length, at) * bars.to_u64() / length).to_i32() - 10, 0, bars - 20)
+        let reply = can_write && item.owner != app.web_user && valid_artist(item.handle)
+        let hot = hit(mut c, left, y + 6, 20, 20, if reply { .Reply(i) } else { .Timestamp(n, at) })
+        portrait(left, y + 6, 20, item.avatar)
+        if hot {
+            Desktop.ring(left + 10, y + 16, 22, 2, 0xffffff)
+            marker = .Some(i)
+        }
+    }
+    if marker is .Some(i) {
+        let item = app.detail.comments[i]
+        let width = std.num.min(306, bars)
+        let anchor = (std.num.min(length, item.at ?? 0) * bars.to_u64() / length).to_i32()
+        let left = x + std.num.clamp(anchor - width / 2, 0, bars - width)
+        Desktop.box(left, y - 62, width, 58, 8, MENU)
+        let reply = can_write && item.owner != app.web_user && valid_artist(item.handle)
+        let title = if reply { "Reply to ${item.name}" } else { item.name.clone() }
+        text(left + 12, y - 58, width - 81, 23, 13, 1, WHITE, title)
+        right(left + width - 69, y - 58, 57, 23, 12, MUTED, time_label(item.at ?? 0))
+        text(left + 12, y - 34, width - 24, 23, 13, 0, SOFT, item.body)
+    } else if writing {
+        let left = x + std.num.clamp(pointer - 79, 0, bars - 158)
+        Desktop.box(left, y - 42, 158, 32, 8, MENU)
+        Desktop.glyph(left + 17, y - 26, 14, I_COMMENT, RED)
+        text(left + 33, y - 42, 120, 32, 12, 1, WHITE, "Comment at ${time_label(shown)}")
+    }
+}
+
+priv fn banner(mut c: Canvas, app: App, n: u64, x: i32, y: i32, w: i32) needs { Desktop } {
+    let t = app.songs[n]
+    let h = track_height(w)
+    let d = h - 32
+    let left = x + 18
+    let span = w - d - 52
+    let art = if app.detail.art.is_empty() { t.cover } else { app.detail.art }
+    wash(x, y, w, h, 14, art)
+    if art.is_empty() || !image(x + w - d - 16, y + 16, d, d, 10, -1, art) {
+        cover(t, x + w - d - 16, y + 16, d, 10)
+    }
+    let ready = playable(app, n)
+    let over = ready && hit(mut c, left, y + 19, 56, 56, .Select(n))
+    Desktop.box(left, y + 19, 56, 56, 28, if !ready { PANEL } else if over { BUTTON_HOT } else { BUTTON })
+    if ready { play_shape(left + 28, y + 47, 23, app.playing && current(app) == n, ON_BUTTON) }
+    else { Desktop.glyph(left + 28, y + 47, 21, if t.private_upload { I_LOCK } else { I_CLOUD_OFF }, MUTED) }
+    text(left + 69, y + 13, span - 69, 38, 26, 2, 0xffffff, t.title)
+    let handle = track_handle(t)
+    let sub = if t.artist == "SoundCloud" && !handle.is_empty() { "@$handle" } else { t.artist.clone() }
+    if t.private_upload { sub.push("  ·  Private") }
+    if !app.detail.age.is_empty() { sub.push("  ·  ${app.detail.age}") }
+    if !app.detail.genre.is_empty() { sub.push("  ·  ${app.detail.genre}") }
+    if app.offline && can_stream(t) { sub.push(if ready { "  ·  Offline preview" } else { "  ·  Unavailable offline" }) }
+    let artist = !handle.is_empty() && hit(mut c, left + 69, y + 50, span - 69, 26, .Artist(n))
+    text(left + 69, y + 50, span - 69, 26, 14, 1, if artist { 0xffffff } else { 0xf0e8ee }, sub)
+    song_wave(mut c, app, n, left, y + h - 90, span)
+    let base = y + h - 47
+    let online = can_stream(t) && !app.offline
+    let queued = !app.standby && app.prefs.queue.contains(t.id)
+    let likeable = can_like(app, n)
+    let after = left + if likeable { 40 } else { 79 }
+    if likeable { like_action(mut c, app, n, left, base + 1) }
+    else { track_button(mut c, left, base, 72, I_UPLOAD, "Tracks", false, .Go(.Upload)) }
+    if private_song(app, n) && !app.offline {
+        composer(mut c, app, n, after, base - 2, left + span - after)
+    } else if online {
+        let end = left + span
+        let wide = span >= 718 && !app.social.editor
+        let exit = end - 36
+        tiny_action(mut c, exit, base + 1, 34, I_ELLIPSIS, "", false, .TrackMenu(n))
+        let pos = exit - 7
+        if span >= 399 {
+            let size = if wide { 106 } else { 34 }
+            pos -= size
+            tiny_action(mut c, pos, base + 1, size, if queued { I_CHECK } else { I_LIST_PLUS }, if !wide { "" } else if queued { "In queue" } else { "Queue" },
+                queued, if queued { .Go(.Queue) } else { .QueueAdd(n) })
+            pos -= 6
+        }
+        if span >= 597 && !app.social.editor {
+            let size = if span >= 850 { 134 } else { 34 }
+            pos -= size
+            tiny_action(mut c, pos, base + 1, size, I_LIST_MUSIC, if size > 34 { "Add to playlist" } else { "" }, false, .PickSet(n))
+            pos -= 6
+        }
+        if span >= 456 {
+            let size = if wide { 91 } else { 34 }
+            pos -= size
+            tiny_action(mut c, pos, base + 1, size, I_LINK, if wide { "Copy link" } else { "" }, false, .CopyLink(n))
+            pos -= 6
+        }
+        if span >= 650 && !app.social.editor {
+            let size = if span >= 810 { 78 } else { 34 }
+            pos -= size
+            tiny_action(mut c, pos, base + 1, size, I_SEND, if size > 34 { "Share" } else { "" }, false, .Go(.Share(n)))
+            pos -= 6
+        }
+        if span >= 503 && app.detail.repostable {
+            let size = if wide { 85 } else { 34 }
+            pos -= size
+            tiny_action(mut c, pos, base + 1, size, I_REPOST, if wide { "Repost" } else { "" }, app.home.reposts.contains(t.id), .Repost(n))
+            pos -= 6
+        }
+        composer(mut c, app, n, after, base - 2, pos - after)
+    } else {
+        track_button(mut c, after, base, 126, if queued { I_CHECK } else { I_LIST_PLUS },
+            if queued { "In queue" } else { "Add to queue" }, queued, if queued { .Go(.Queue) } else { .QueueAdd(n) })
+        if ready && after + 246 <= left + span { track_button(mut c, after + 134, base, 112, I_LIST_MUSIC, "Play next", false, .PlayNext(n)) }
+    }
+}
+
+priv fn composer(mut c: Canvas, app: App, n: u64, x: i32, y: i32, w: i32) needs { Desktop } {
+    let draft = app.social.draft
+    let active = draft.track == app.songs[n].id
+    let saving = app.social.op == COMMENT && app.social.target == app.songs[n].id
+    let focus = active && app.social.editor && !saving
+    if focus { c.composer = Hit { x, y, w, h: 35, action: .WriteComment(n) } }
+    let stamp = active && draft.time >= 0
+    let enabled = app.detail.details && app.detail.commentable && !saving
+    let hot = enabled && hit(mut c, x, y, w, 35, .WriteComment(n))
+    Desktop.box(x, y, w, 35, 8, if focus { RED } else if hot { MUTED } else { EDGE })
+    Desktop.box(x + 1, y + 1, w - 2, 33, 7, PANEL)
+    if !app.detail.commentable || !app.detail.details {
+        let loading = app.jobs[SONG_PAGE] != 0
+        let title = if !app.detail.commentable { "Comments are turned off" } else if loading { "Loading discussion…" } else { "Reload discussion" }
+        text(x + 12, y, w - 47, 35, 13, 0, MUTED, title)
+        if !loading && !app.detail.details { icon(mut c, x + w - 18, y + 17, I_REFRESH_CW, 15, SOFT, .RetryDetail) }
+        return
+    }
+    let left = x + 11
+    if w > 247 {
+        portrait(x + 6, y + 5, 25, avatar(app))
+        left = x + 40
+    }
+    let right = x + w - 36
+    let text_value = if active { draft.text } else { "" }
+    let count = text_count(text_value)
+    let filled = !text_value.trim().is_empty() && count <= 500
+    let tint = if saving { MUTED } else if filled { RED } else { SOFT }
+    if enabled { let _ = hit(mut c, right, y, 36, 35, .PostComment(n)) }
+    Desktop.glyph(right + 18, y + 18, 17, if saving { I_REFRESH_CW } else { I_SEND }, tint)
+    if focus || stamp {
+        let tw = if stamp { 61 } else { 29 }
+        right -= tw
+        let hover = enabled && hit(mut c, right, y, tw, 35, .ToggleTime(n))
+        Desktop.box(right, y + 6, tw, 23, 5, if hover { HOVER } else { SURFACE })
+        if stamp {
+            center(right + 2, y, tw - 17, 35, 12, 1, RED, time_label(draft.time.to_u64()))
+            Desktop.glyph(right + tw - 10, y + 18, 11, I_X, SOFT)
+        } else { Desktop.glyph(right + 14, y + 18, 14, I_CLOCK_3, SOFT) }
+        right -= 6
+    }
+    if count > 425 && right - left > 126 {
+        right -= 39
+        center(right, y, 38, 35, 11, 0, if count < 500 { MUTED } else { RED }, "${500 - count.to_i64()}")
+    }
+    if text_value.is_empty() {
+        text(left + if focus { 4 } else { 0 }, y, right - left - 5, 35, 13, 0, MUTED, "Write a comment")
+    } else if !focus {
+        text(left, y, right - left, 35, 13, 0, if saving { SOFT } else { WHITE }, text_value)
+    }
+    if focus { paint_field(left, y + 3, right - left, 29, 13, text_value, draft.caret, draft.select_all) }
+}
+
+priv fn track_rail(mut c: Canvas, app: App, n: u64, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let top = y
+    if app.detail.details {
+        let hot = hit(mut c, x, top, w, 77, .Uploader)
+        Desktop.box(x, top, w, 128, 12, SURFACE)
+        portrait(x + 13, top + 13, 52, app.detail.portrait)
+        let label = "${compact(app.detail.followers)} followers  ·  ${compact(app.detail.uploads)} tracks"
+        let creator = person_index(app, app.detail.artist)
+        let name = if creator is .Some(i) { app.browse.people[i].name } else { app.songs[n].artist }
+        text(x + 78, top + 12, w - 94, 25, 15, 1, if hot { RED } else { WHITE }, name)
+        text(x + 78, top + 38, w - 81, 22, 12, 0, SOFT, label)
+        if creator is .Some(p) {
+            artist_button(mut c, app, p, x + 12, top + 80, 120)
+            muted_button(mut c, x + 139, top + 80, w - 151, 0, "View artist", .Person(p))
+        } else { muted_button(mut c, x + 12, top + 80, w - 24, I_USER, "View artist", .Uploader) }
+        top += 148
+    }
+    top += listener_strip(mut c, app, n, x, top, w)
+    if !app.detail.related.is_empty() {
+        title_line(mut c, x, top, w, "Related tracks", I_RADIO, .Go(.Audience(n, 2)))
+        top += 42
+        for index in app.detail.related {
+            let over = hit(mut c, x, top, w, 57, .Go(.Detail(index)))
+            if over { Desktop.box(x, top, w, 57, 7, HOVER) }
+            cover(app.songs[index], x, top + 6, 45, 6)
+            if hit(mut c, x, top + 6, 45, 45, .Select(index)) {
+                Desktop.shade(x, top + 6, 45, 45, 6, 0x95000000, 0x95000000)
+                play_shape(x + 22, top + 28, 15, current(app) == index && app.playing, 0xffffff)
+            }
+            text(x + 56, top + 5, w - 60, 23, 13, 1, WHITE, app.songs[index].title)
+            text(x + 56, top + 28, w - 60, 21, 12, 0, MUTED, app.songs[index].artist)
+            top += 57
+        }
+    }
+    top - y
+}
+
+priv fn comment_rows(mut c: Canvas, app: App, n: u64, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let count = app.detail.comments.len()
+    let total = if song_stats(app, n) is .Some(s) { std.num.max(count, s.comments) } else { count }
+    Desktop.glyph(x + 9, y + 15, 15, I_COMMENT, SOFT)
+    let title = if total == 1 { "1 comment" } else if total > count && count > 0 { "$count of $total comments" } else if total == 0 { "Comments" } else { "$total comments" }
+    text(x + 25, y, w - 164, 30, 14, 1, WHITE, title)
+    let loading = app.jobs[COMMENTS] != 0 || (app.sync.op == PRIVATE_DISCUSSION && app.sync.target == app.detail.id)
+    let sorting = loading && !app.detail.append
+    if app.detail.discussion {
+        icon(mut c, x + w - if count > 1 { 116 } else { 16 }, y + 15, I_REFRESH_CW, 14, if sorting { RED } else { MUTED },
+            if loading { .None } else { .RefreshComments })
+    }
+    if count > 1 {
+        let over = !loading && hit(mut c, x + w - 95, y, 95, 30, .SortComments)
+        Desktop.glyph(x + w - 76, y + 15, 14, I_LIST_ORDERED, SOFT)
+        right(x + w - 63, y, 61, 30, 13, if over { WHITE } else { SOFT }, if sorting { "Loading…" } else if app.detail.oldest { "Oldest" } else { "Newest" })
+    }
+    Desktop.box(x, y + 33, w, 1, 0, EDGE)
+    let top = y + 44
+    if count == 0 {
+        let pending = app.jobs[SONG_PAGE] != 0 || loading
+        let line = if !app.detail.commentable { "The artist disabled comments." } else if pending { "Loading comments…" } else if app.detail.discussion { "No comments yet" } else { "Comments unavailable" }
+        text(x, top, w - 60, 27, 14, 0, MUTED, line)
+        if !pending && app.detail.commentable && !app.detail.discussion { icon(mut c, x + w - 17, top + 14, I_REFRESH_CW, 16, SOFT, .RetryDetail) }
+        top += 32
+    }
+    for index in 0..count {
+        let item = app.detail.comments[index]
+        let child = same_thread(index, app.detail.comments)
+        let inset = if child { 44 } else { 0 }
+        if top < c.bottom && top > -90 {
+            if child {
+                Desktop.box(x + 18, top - 13, 1, 32, 0, EDGE)
+                Desktop.box(x + 18, top + 18, 18, 1, 0, EDGE)
+            }
+            portrait(x + inset, top + 3, if child { 32 } else { 38 }, item.avatar)
+        }
+        let tx = x + 50 + inset
+        let off = if item.at.is_some() { 58 } else { 0 }
+        if item.at is .Some(pos) {
+            let hot = hit(mut c, tx, top, 49, 22, .Timestamp(n, pos))
+            Desktop.box(tx, top, 49, 22, 5, if hot { HOVER } else { SURFACE })
+            center(tx, top, 49, 22, 12, 1, if hot { WHITE } else { RED }, time_label(pos))
+        }
+        if !item.handle.is_empty() { let _ = hit(mut c, x + inset, top, 39, 42, .CommentAuthor(index)) }
+        let by_artist = item.owner > 0 && item.owner == app.detail.artist_id
+        let label = if by_artist { "${item.name}  ·  Artist" } else { item.name }
+        let tag = if item.artist_liked { 84 } else { 0 }
+        let name_width = w - 180 - off - tag - inset
+        let name_over = !item.handle.is_empty() && hit(mut c, tx + off, top, name_width, 22, .CommentAuthor(index))
+        text(tx + off, top, name_width, 22, 13, 1, if name_over || by_artist { RED } else { WHITE }, label)
+        if tag > 0 {
+            Desktop.heart(x + w - 119 - tag, top + 11, 13, 1, HEART)
+            text(x + w - 106 - tag, top, tag, 22, 12, 0, SOFT, "by artist")
+        }
+        right(x + w - 125, top, 124, 22, 12, MUTED, item.age)
+        let reply = app.detail.commentable && valid_artist(item.handle) && item.owner != app.web_user
+        let own = !app.api && item.id > 0 && app.web_user != 0 && item.owner == app.web_user
+        let confirm = own && item.id == app.detail.confirm_remove
+        let busy = app.social.op >= HEART_COMMENT && app.social.op <= REMOVE_COMMENT && app.social.comment == item.id
+        let space = if reply || own { 76 } else { 0 }
+        let heart = item.id > 0 && !app.api
+        let count = if item.likes > 0 { compact(item.likes) } else { "" }
+        let reaction = if item.likes > 0 { 35 + width_of(count, 12, 0) } else if heart { 30 } else { 0 }
+        let width = if confirm { 144 } else { space + reaction + 4 }
+        let height = Desktop.paragraph(tx, top + 25, w - width - 52 - inset, 4096, SOFT, std.sys.utf8_to_utf16_nul(item.body))
+        if confirm {
+            tiny_action(mut c, x + w - 138, top + 22, 100, I_TRASH_2, "Delete now", true, .RemoveComment(item.id))
+            icon(mut c, x + w - 15, top + 36, I_X, 15, SOFT, .Dismiss)
+        } else if own {
+            let deleting = busy && app.social.op == REMOVE_COMMENT
+            let hot = hit(mut c, x + w - 70, top + 22, 70, 25, if busy { .None } else { .AskRemove(item.id) })
+            Desktop.glyph(x + w - 58, top + 34, 13, if deleting { I_REFRESH_CW } else { I_TRASH_2 }, if hot { RED } else { MUTED })
+            right(x + w - 48, top + 22, 47, 25, 12, if hot { WHITE } else { SOFT }, if deleting { "Saving" } else { "Delete" })
+        } else if reply {
+            let hot = hit(mut c, x + w - 67, top + 22, 67, 25, .Reply(index))
+            Desktop.glyph(x + w - 51, top + 34, 13, I_AT, if hot { RED } else { MUTED })
+            right(x + w - 44, top + 22, 43, 25, 12, if hot { WHITE } else { SOFT }, "Reply")
+        }
+        if !confirm && (heart || item.likes > 0) {
+            let end = x + w - space
+            let pending = busy && app.social.op != REMOVE_COMMENT
+            let retry = !item.reactions && app.web_user != 0 && app.detail.reaction_failed && app.sync.op != REACTIONS
+            let waiting = heart && !item.reactions && app.web_user != 0 && !retry && !app.offline && !app.reconnect
+            let hot = heart && !busy && !waiting && hit(mut c, end - reaction, top + 21, reaction, 27, .React(item.id))
+            if hot { Desktop.box(end - reaction, top + 21, reaction, 27, 7, HOVER) }
+            if item.likes > 0 { right(end - reaction + 4, top + 22, reaction - 30, 25, 12, if item.liked { HEART } else { MUTED }, count) }
+            if pending || retry { Desktop.glyph(end - 15, top + 35, 13, I_REFRESH_CW, if hot { WHITE } else { MUTED }) }
+            else if waiting { Desktop.glyph(end - 15, top + 35, 14, I_ELLIPSIS, MUTED) }
+            else { Desktop.heart(end - 15, top + 35, 15, if item.liked { 1 } else { 0 }, if item.liked { HEART } else if hot { RED } else { MUTED }) }
+        }
+        top += 43 + std.num.clamp(height, 19, 4096)
+    }
+    if !app.detail.next.is_empty() {
+        let busy = loading
+        muted_button(mut c, x + (w - 194) / 2, top + 5, 194, I_CHEVRON_DOWN, if busy { "Loading…" } else { "More comments" }, if busy { .None } else { .MoreComments })
+        top += 51
+    }
+    top - y
+}
+
+priv fn detail(mut c: Canvas, app: App, n: u64, x: i32, y: i32, w: i32) -> i32 needs { Desktop } {
+    let online = can_stream(app.songs[n]) && !app.offline
+    let start = y + 6
+    if start + track_height(w) > 32 { banner(mut c, app, n, x, start, w) }
+    let top = start + track_height(w) + 20
+    let rail = if online && w >= 755 { std.num.clamp(w / 4, 254, 310) } else { 0 }
+    let width = if rail > 0 { w - rail - 25 } else { w }
+    let bottom = if rail > 0 { top + track_rail(mut c, app, n, x + w - rail, top, rail) } else { top }
+    Desktop.glyph(x + 9, top + 15, 16, I_AUDIO_LINES, SOFT)
+    text(x + 25, top, width - 230, 30, 14, 1, WHITE, "Details")
+    if song_stats(app, n) is .Some(stat) {
+        let labels = [stat.plays, stat.likes, stat.reposts]
+        let icons = [I_PLAY, I_HEART, I_REPEAT]
+        for i in 0..3u64 {
+            let px = x + width - (3 - i.to_i32()) * 66
+            let hot = online && i > 0 && hit(mut c, px, top, 64, 30, .Go(.Audience(n, i - 1)))
+            Desktop.glyph(px + 8, top + 15, 13, icons[i], if hot { RED } else { MUTED })
+            text(px + 21, top, 44, 30, 12, 1, if hot { WHITE } else { SOFT }, compact(labels[i]))
+        }
+    }
+    Desktop.box(x, top + 33, width, 1, 0, EDGE)
+    top += 45
+    if !app.detail.description.is_empty() {
+        let cap = if app.detail.expanded { 32000 } else { 80 }
+        let h = Desktop.paragraph(x, top, width, cap, SOFT, std.sys.utf8_to_utf16_nul(app.detail.description))
+        top += std.num.min(cap, h)
+        if h > 80 {
+            let over = hit(mut c, x, top + 3, 98, 26, .Expand)
+            text(x, top + 3, 78, 26, 12, 1, if over { RED } else { WHITE }, if app.detail.expanded { "Show less" } else { "Show more" })
+            Desktop.glyph(x + 85, top + 16, 14, if app.detail.expanded { I_UP } else { I_CHEVRON_DOWN }, SOFT)
+            top += 29
+        }
+    } else {
+        let caption = if !online { "${app.songs[n].artist}   ·   ${time_label(app.songs[n].duration)}" }
+            else if app.jobs[SONG_PAGE] != 0 { "Loading track details…" }
+            else if app.detail.details { "${app.songs[n].artist}   ·   ${time_label(app.songs[n].duration)}   ·   ${app.detail.age}" } else { "Track details unavailable" }
+        text(x, top, width, 26, 14, 0, MUTED, caption)
+        top += 28
+    }
+    top += 15
+    if online || (private_song(app, n) && !app.offline) {
+        top += comment_rows(mut c, app, n, x, top, width)
+        if online && rail == 0 { top += track_rail(mut c, app, n, x, top + 10, width) + 10 }
+    }
+    if !online && !app.songs[n].private_upload {
+        let nearby: Vec<u64> = []
+        for i in 0..app.songs.len() {
+            if i != n && app.songs[n].artist == app.songs[i].artist && playable(app, i) { nearby.push(i) }
+        }
+        if nearby.is_empty() { for i in rows(app, .Queue) { if n != i { nearby.push(i) } } }
+        if !nearby.is_empty() {
+            title_line(mut c, x, top, w, if app.songs[nearby[0]].artist == app.songs[n].artist { "More from ${app.songs[n].artist}" } else { "In your queue" }, I_LIST_MUSIC, .Go(.Queue))
+            top += 46
+            for i in 0..std.num.min(8, nearby.len()) {
+                mini_track(mut c, app, nearby[i], x, top, w)
+                top += 57
+            }
+        }
+    }
+    std.num.max(top, bottom) - y + 12
+}

@@ -1,0 +1,129 @@
+namespace blooddrop
+
+test "signed Home waits for the right user and survives restart" {
+    provide { std.sys.MemFs, Desktop, AudioHost } {
+        create_web_account(17, Identity { id: 81, name: "Tester", handle: "tester" })?
+        let app = restore_profile(17)
+        app.web_key = 17
+        app.web_mode = 8
+        app.stage = 6
+        let tracks = std.bytes.of_str(r#"{"collection":[{"track":{"id":23,"kind":"track","title":"Song","user":{"username":"Test"},"permalink_url":"https://soundcloud.com/test/song","duration":30000}}]}"#)
+        let profile = std.bytes.of_str(r#"{"id":81,"username":"Tester","permalink":"tester","avatar_url":"https://i1.sndcdn.com/avatars-test-large.jpg","email":"OMIT"}"#)
+        web_event(mut app, 17, 3, tracks)
+        web_event(mut app, 17, 2, tracks)
+        web_event(mut app, 91, 5, profile)
+        assert !app.verified && app.deferred.len() == 2
+        assert rows(app, .Library).is_empty()
+        assert rows(restore_profile(17), .Library).is_empty()
+        web_event(mut app, 17, 5, profile)
+        assert app.verified && app.deferred.is_empty()
+        assert rows(app, .History).len() == 1 && rows(app, .Likes).len() == 1
+        assert app.songs[current(app)].id == 23 && !app.playing
+        assert section_tiles(app, 1).len() == 1 && section_tiles(app, 9).len() == 1
+        web_event(mut app, 17, 1, tracks)
+        let saved = restore_profile(17)
+        assert rows(saved, .Library).len() == 1 && rows(saved, .Feed).len() == 1
+        assert saved.home.avatar == "https://i1.sndcdn.com/avatars-test-t200x200.jpg"
+        assert !std.sys.Fs.read_text(".local/accounts/17/library/home.json")?.contains("OMIT")
+        assert rows(restore_profile(0), .Library).is_empty()
+
+        create_web_account(18, Identity { id: 82, name: "Different", handle: "different" })?
+        let other = restore_profile(18)
+        other.web_key = 18
+        other.web_mode = 8
+        web_event(mut other, 18, 2, tracks)
+        web_event(mut other, 18, 5, profile)
+        assert !other.verified && other.deferred.is_empty() && !other.error.is_empty()
+        assert rows(restore_profile(18), .Likes).is_empty()
+    }
+}
+
+test "home uses verified discovery playlists, artist thumbnails and public tracks" {
+    provide { std.sys.MemFs } {
+        create_web_account(24, Identity { id: 82, name: "Listener", handle: "listener" })?
+        let app = restore_profile(24)
+        let data = std.bytes.of_str(r#"{"collection":[{"title":"More of what you like","items":{"collection":[{"kind":"system-playlist","short_title":"Radio","permalink_url":"https://soundcloud.com/discover/sets/radio:21","artwork_url":"https://i1.sndcdn.com/artworks-0123-large.jpg","tracks":[{"id":21},{"id":24}],"secret_token":"OMIT"},{"kind":"playlist","title":"Private","sharing":"private","permalink_url":"https://soundcloud.com/a/sets/private"}]}}]}"#)
+        let cards = web_cards(data, 6)?
+        assert cards.len() == 1 && cards[0].ids.len() == 2
+        assert cards[0].artwork == "https://i1.sndcdn.com/artworks-0123-t200x200.jpg"
+        apply_batch(mut app, WebBatch { kind: 6, cards: move cards })
+        let people = std.bytes.of_str(r#"{"collection":[{"user":{"kind":"user","username":"Singer","permalink_url":"https://soundcloud.com/singer","avatar_url":"https://i1.sndcdn.com/avatars-abcd-large.jpg","followers_count":6800}}]}"#)
+        for i in 0..2 {
+            apply_batch(mut app, WebBatch { kind: 9, cards: web_cards(people, 9)? })
+        }
+        assert app.home.cards.len() == 2 && app.home.cards[1].followers == 6800
+        let tracks = std.bytes.of_str(r#"[{"id":24,"title":"One","permalink_url":"https://soundcloud.com/a/one","user":{"username":"A"},"artwork_url":null,"playback_count":20},{"id":21,"title":"Two","permalink_url":"https://soundcloud.com/b/two","user":{"username":"B"},"artwork_url":"https://i1.sndcdn.com/artworks-321-large.jpg"}]"#)
+        apply_batch(mut app, WebBatch { kind: 11, tracks: web_tracks(tracks, 11)? })
+        assert rows(app, .Discover(0)).len() == 2
+        assert app.songs[rows(app, .Discover(0))[0]].id == 21
+        cache_web_library(app)?
+        let restored = restore_profile(24)
+        assert restored.home.stats[0].plays == 20
+        assert restored.home.cards.len() == 2
+        assert section_tiles(restored, 2).len() == 1 && section_tiles(restored, 8).is_empty()
+        assert !std.sys.Fs.read_text(".local/accounts/24/library/home.json")?.contains("OMIT")
+        assert restored.songs[1].cover == "https://i1.sndcdn.com/artworks-321-t200x200.jpg"
+    }
+}
+
+test "sync skips collections that arrived early and preserves response order" {
+    provide { std.sys.MemFs } {
+        assert next_stage(6, [6]) == 2
+        assert next_stage(6, [6, 2, 3]) == 1
+        assert next_stage(2, [3, 1]) == 0
+        assert next_stage(1, []) == 0
+        let app = restore_profile(0)
+        app.web_user = 82
+        let a = Track { id: 7, artist: "Singer", title: "Older", liked: true }
+        let b = Track { id: 8, artist: "Singer", title: "Newer", liked: true }
+        apply_batch(mut app, WebBatch { kind: 2, tracks: [a.clone(), b.clone()] })
+        apply_batch(mut app, WebBatch { kind: 2, tracks: [move b, move a] })
+        let order = rows(app, .Likes)
+        assert order.len() == 2 && app.songs[order[0]].id == 8
+        assert app.received.len() == 1
+    }
+}
+
+test "search results stay separate and a late response cannot redirect navigation" {
+    provide { std.sys.MemFs } {
+        let app = restore_profile(0)
+        app.page = .Search
+        app.cloud.requested = .Search
+        let t = Track { id: 7, artist: "Artist", title: "Song", url: "https://soundcloud.com/artist/song" }
+        apply_batch(mut app, WebBatch { kind: 4, tracks: [t.clone()] })
+        assert app.page == .Cloud && rows(app, .Cloud).len() == 1
+        assert rows(app, .Library).is_empty()
+        toggle_like(mut app, app.cloud.results[0])
+        assert rows(app, .Library).len() == 1
+        save(app)?
+        let saved = restore_profile(0)
+        assert rows(saved, .Likes).len() == 1 && saved.songs[0].id == 7
+        assert !(std.sys.Fs.exists(".local/library/index.json") ?? false)
+        app.page = .Home
+        apply_batch(mut app, WebBatch { kind: 4, tracks: [move t] })
+        assert app.page == .Home
+    }
+}
+
+test "artwork and collection paths reject signed URLs and other hosts" {
+    assert artwork_url("https://i1.sndcdn.com/avatars-a-large.jpg?token=OMIT").is_empty()
+    assert artwork_url("https://i1.sndcdn.com/visuals-banner-original.jpg") == "https://i1.sndcdn.com/visuals-banner-t1240x260.jpg"
+    assert artwork_url("https://i1.sndcdn.com/artworks-cover-original.jpg") == "https://i1.sndcdn.com/artworks-cover-t500x500.jpg"
+    assert artwork_url("https://i1.sndcdn.com/avatars-x/../../foo.jpg").is_empty()
+    assert artwork_url("https://i1.sndcdn.com.invalid/artworks-a-large.jpg").is_empty()
+    assert !card_link("https://soundcloud.com/user/sets/collection?key=OMIT")
+    assert !card_link("https://soundcloud.com/../sets/injection")
+    assert card_link("https://soundcloud.com/discover/sets/mix:123")
+}
+
+test "yearly mixes fill a short shelf and name the listener even for blank display names" {
+    provide { std.sys.MemFs } {
+        let app = restore_profile(0)
+        app.user = "artist"
+        let data = std.bytes.of_str(r#"{"collection":[{"title":"Play it back","items":[{"kind":"system-playlist","short_title":"Your 2026 Playback","short_description":"Made for ⠀","permalink_url":"https://soundcloud.com/discover/sets/your-playback::artist:2026","artwork_url":"https://i1.sndcdn.com/artworks-0123-original.jpg"}]},{"title":"Made for you","items":[{"kind":"playlist","title":"Next up","permalink_url":"https://soundcloud.com/artist/sets/next"}]},{"title":"Mixed for you","items":[{"kind":"playlist","title":"Next up","permalink_url":"https://soundcloud.com/artist/sets/next"},{"kind":"playlist","title":"Your Mix","permalink_url":"https://soundcloud.com/artist/sets/your-mix"}]}]}"#)
+        merge_cards(mut app.home, web_cards(data, 6)?)
+        assert app.home.cards[0].artwork == "https://i1.sndcdn.com/artworks-0123-t500x500.jpg"
+        assert card_caption(app, app.home.cards[0]) == "Made for artist"
+        assert section_tiles(app, 0).len() == 3 && section_tiles(app, 3).is_empty()
+    }
+}

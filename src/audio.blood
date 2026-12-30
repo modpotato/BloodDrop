@@ -1,0 +1,91 @@
+namespace blooddrop
+
+priv extern service AudioHost {
+    fn resolve(stage: i32, track: u64, @ptr url: [u16]) -> i32 = "bd_resolve"
+    fn resolve_size() -> i32 = "bd_resolve_size"
+    fn resolve_read(mut buf: [u8], mut n: i32) -> i32 = "bd_resolve_read"
+    fn cancel() = "bd_resolve_cancel"
+    fn stream(@ptr url: [u16], volume: i32, start: i32, play: i32) = "bd_stream_open"
+    fn command(command: i32, value: i32) = "bd_stream_command"
+    fn status(mut pos: i32, mut duration: i32) -> i32 = "bd_stream_status"
+    fn shutdown() = "bd_stream_shutdown"
+    fn send(@ptr command: [u16], @ptr mut reply: [u16], capacity: u32, window: u64) -> u32 = "mciSendStringW"
+}
+
+// Use one MCI alias, always on the UI thread. Status queries return a string
+// and successful control commands usually return an empty string.
+priv fn audio_command(command: str) -> Option<str> needs { AudioHost } {
+    let request = std.sys.utf8_to_utf16_nul(command)
+    let reply: Vec<u16> = Vec.filled(64, 0)
+    let capacity = reply.len().to_u32()
+    if AudioHost.send(request, mut reply, capacity, 0) != 0 { return .None }
+    .Some(std.sys.utf16_slice_to_utf8(reply) ?? "")
+}
+
+priv fn audio_time(command: str) -> u64 needs { AudioHost } {
+    let .Some(value) = audio_command(command) else { return 0 }
+    std.num.parse_u64(value) ?? 0
+}
+
+priv fn audio_stop() needs { AudioHost } {
+    let _ = audio_command("close bdaudio")
+}
+
+// Only a local filename may be interpolated into an MCI command.
+priv fn audio_local_path(path: str) -> bool {
+    if path.is_empty() || path.contains("\"") || path.starts_with("\\\\") || path.starts_with("//") {
+        return false
+    }
+    if (path.find(":") ?? 1) != 1 { return false }
+    for c in path.chars() {
+        if c < 32 { return false }
+    }
+    true
+}
+
+// Explicit mpegvideo selects the per-device volume control for WAV too.
+priv fn audio_open(path: str) -> u64 needs { AudioHost } {
+    audio_stop()
+    if !audio_local_path(path) { return 0 }
+    if audio_command("open \"$path\" type mpegvideo alias bdaudio").is_none() { return 0 }
+    let duration = if audio_command("set bdaudio time format milliseconds").is_some() {
+        audio_time("status bdaudio length")
+    } else { 0 }
+    if duration == 0 { audio_stop() }
+    duration
+}
+
+priv fn audio_position() -> u64 needs { AudioHost } {
+    audio_time("status bdaudio position")
+}
+
+priv fn audio_ended() -> bool needs { AudioHost } {
+    let .Some(mode) = audio_command("status bdaudio mode") else { return false }
+    mode == "stopped" && audio_position() >= audio_time("status bdaudio length")
+}
+
+priv fn audio_play() -> bool needs { AudioHost } {
+    if audio_ended() {
+        return audio_command("play bdaudio from 0").is_some()
+    }
+    audio_command("play bdaudio").is_some()
+}
+
+priv fn audio_pause() -> bool needs { AudioHost } {
+    audio_command("pause bdaudio").is_some()
+}
+
+priv fn audio_seek(ms: u64) -> bool needs { AudioHost } {
+    let .Some(mode) = audio_command("status bdaudio mode") else { return false }
+    let length = audio_time("status bdaudio length")
+    let target = std.num.min(ms, length)
+    if mode == "playing" && target < length {
+        return audio_command("play bdaudio from $target").is_some()
+    }
+    audio_command("seek bdaudio to $target").is_some()
+}
+
+priv fn audio_volume(percent: u64) -> bool needs { AudioHost } {
+    let level = std.num.min(percent, 100) * 10
+    audio_command("setaudio bdaudio volume to $level").is_some()
+}

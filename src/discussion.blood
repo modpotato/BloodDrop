@@ -1,0 +1,78 @@
+namespace blooddrop
+
+priv fn request_discussion(mut app: App, oldest: bool, append: bool, client: str) needs { Desktop } {
+    if app.offline || app.jobs[COMMENTS] != 0 || app.detail.id == 0 { return }
+    if append && (app.detail.next.is_empty() || app.detail.oldest != oldest) { return }
+    if index_of(app, app.detail.id) is .Some(n) {
+        if app.songs[n].private_upload {
+            if !private_song(app, n) || (app.sync.op == PRIVATE_DISCUSSION && app.sync.target == app.detail.id) { return }
+            app.detail.requested_oldest = oldest
+            app.detail.append = append
+            read_account(mut app, PRIVATE_DISCUSSION, append)
+            return
+        }
+    }
+    if client.is_empty() { return }
+    let cursor = if append { app.detail.next.clone() } else { "&offset=0" }
+    let sort = if oldest { "oldest" } else { "newest" }
+    let url = "https://api-v2.soundcloud.com/tracks/${app.detail.id}/comments?threaded=1&filter_replies=0&sort=$sort&limit=50$cursor&client_id=$client"
+    app.detail.requested_oldest = oldest
+    app.detail.append = append
+    read_public(mut app, COMMENTS, url)
+    if app.jobs[COMMENTS] == 0 { app.error = "Couldn’t start the comment request." }
+}
+
+// Keep the last complete page visible while sorting or refreshing. Ignore
+// duplicate IDs if a new comment shifted an offset during pagination.
+priv fn discussion_page(mut app: App, data: [u8], length: u64) -> bool needs { Desktop } {
+    let .Ok(comments) = try discussion(data, app.detail.id, length) else { return false }
+    let next = continuation(std.json.Cursor.new(data).str_or("next_href", "") ?? "")
+    let more = app.detail.append
+    app.detail.next = if (more && next == app.detail.next) || comments.is_empty() { "" } else { move next }
+    let all = if more || !app.detail.discussion { std.mem.take(mut app.detail.comments) } else { [] }
+    let seen: Set<u64> = Set.new()
+    for c in all { if c.id > 0 { let _ = seen.insert(c.id) } }
+    // A refreshed discussion and its personalized reactions arrive separately.
+    // Keep the last confirmed display until the second request completes.
+    for item in move comments {
+        if item.id > 0 && !seen.insert(item.id) { continue }
+        if !more && item.id > 0 && app.web_user > 0 && !app.api {
+            for old in app.detail.comments {
+                if old.id != item.id || old.owner != item.owner { continue }
+                item.likes = old.likes
+                item.liked = old.liked
+                item.artist_liked = old.artist_liked
+                break
+            }
+        }
+        all.push(move item)
+    }
+    app.detail.comments = move all
+    app.detail.oldest = app.detail.requested_oldest
+    app.detail.discussion = true
+    app.detail.confirm_remove = 0
+    app.detail.reaction_failed = false
+    app.detail.need_reactions = !app.detail.comments.is_empty() && app.web_user > 0 && !app.api
+    true
+}
+
+priv fn same_thread(index: u64, rows: Vec<Comment>) -> bool {
+    index > 0 && index < rows.len() && rows[index].at.is_some() && rows[index].at == rows[index - 1].at
+}
+
+priv fn insert_receipt(mut detail: TrackPage, move fresh: Comment) {
+    let previous = std.mem.take(mut detail.comments)
+    let index = if detail.oldest { previous.len() } else { 0 }
+    if fresh.at.is_some() && fresh.body.starts_with("@") {
+        for i in 0..previous.len() {
+            if previous[i].at == fresh.at { index = i + 1 }
+        }
+    }
+    let i: u64 = 0
+    for comment in move previous {
+        if i == index { detail.comments.push(fresh.clone()) }
+        if comment.id != fresh.id { detail.comments.push(move comment) }
+        i += 1
+    }
+    if i == index { detail.comments.push(move fresh) }
+}

@@ -1,3 +1,6 @@
+> [!WARNING]
+> **yo, this is SUUUPER fucking experimental.** It leans on SoundCloud's web frontend, down to hardcoded Next.js chunk names for uploads, so it will likely break as soon as they push an update. PRs welcome, bla bla bla.
+
 <p align="center">
   <img src="docs/header.svg" alt="BloodDrop" width="100%">
 </p>
